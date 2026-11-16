@@ -31,9 +31,10 @@ function sameSecret(given: string, expected: string): boolean {
 }
 
 /**
- * The gate. `secret` is read on every request, so a secret the vault
- * serves later is taken up without a restart; with none configured the
- * service refuses every gated request rather than answer them open.
+ * The gate. `secret` defaults to the process's environment, which boot.ts
+ * fills from the vault once, at the start: a secret the vault serves later,
+ * or a changed one, takes a restart. With none configured the service
+ * refuses every gated request rather than answer them open.
  */
 export function requireApiSecret(
   secret: () => string | undefined = () =>
