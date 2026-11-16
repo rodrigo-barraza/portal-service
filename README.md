@@ -29,7 +29,7 @@ src/
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/`, `/health` | Service info / liveness |
+| `GET` | `/` · `/health` | Service info (gated) · liveness (open: the container's health check) |
 | `GET` | `/services` | Health of all services + infrastructure (`?refresh=true` re-probes), with dependency edges and watchdog state |
 | `POST` | `/services/check` | Re-probe everything (same body as `?refresh=true`) |
 | `POST` | `/services/reload` | Re-fetch the vault registry |
@@ -50,7 +50,22 @@ src/
 | `GET` | `/external-apis` · `/external-apis/timeseries` | Third-party API usage (Cloud Monitoring + prism + tools-service) |
 | `POST` / `GET` | `/watchdog/heartbeat/:token/:projectId[/fail]` · `/watchdog` | Healthchecks.io-compatible push heartbeat · watchdog state |
 
-Auth on the destructive endpoints is deliberately deferred for now.
+## Access
+
+Every route answers only a caller that sends portal-service's API secret
+(`x-api-secret: $PORTAL_SERVICE_API_SECRET`, from the vault's config), and
+anything else gets `401` (owner, 2026-11-16: api.portal.rod.dev should require
+the admin sign-in, "Yes"). Two callers hold it, both on servers: portal-client,
+whose pages reach this service through its own `/api/portal/*`, which checks
+the admin for every request and adds the secret there, and tools-service, for
+its analytics tools. A browser never holds it.
+
+Open to anyone: `GET /health` (the container's health check) and the
+watchdog's push heartbeats (`/watchdog/heartbeat/:token/...`), which carry a
+token of their own. With no secret configured, every other route answers
+`503` rather than answer open (`src/middleware/ApiSecretMiddleware.ts`, held by
+`src/__tests__/ApiSecretMiddleware.test.ts`, which also requires the gate to
+stand before the first route in `index.ts`).
 
 ## Docker Integration
 

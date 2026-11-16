@@ -15,6 +15,7 @@ import {
 import { errorHandler, notFoundHandler } from "./utils/errors.ts";
 import logger from "./utils/logger.ts";
 import { requestLoggerMiddleware } from "./middleware/RequestLoggerMiddleware.ts";
+import { requireApiSecret } from "./middleware/ApiSecretMiddleware.ts";
 import MongoWrapper from "./wrappers/MongoWrapper.ts";
 import {
   PORT,
@@ -117,6 +118,9 @@ app.use(
 // heartbeat parses its own small text body). Parsing up to 5 MB of JSON
 // on every POST to a public API was pure attack surface.
 app.use(requestLoggerMiddleware);
+// Every route below answers only a caller holding the API secret, but the
+// health check and the watchdog's token-signed heartbeats (the gate's header).
+app.use(requireApiSecret());
 
 // ─── Endpoint Registry ────────────────────────────────────────────
 
