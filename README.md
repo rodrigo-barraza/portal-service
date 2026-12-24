@@ -39,7 +39,8 @@ src/
 | `POST` | `/containers/:name/restart` · `stop` · `start` `?device=` | Lifecycle action on any container by name |
 | `GET` | `/containers/previews/:domain` | Cached screenshot of a registered client domain |
 | `GET` | `/devices` | Hosts with their services, infrastructure and live hardware specs |
-| `GET` | `/stats/containers` · `/stats/containers/history` · `/stats/containers/metrics` | Live Docker stats, 5 s ring buffer, persisted 30 s samples (7-day TTL) |
+| `GET` | `/stats/containers` · `/stats/containers/history` · `/stats/containers/metrics` | Live Docker stats per container and per host, the latest samples in memory, persisted 30 s samples (7-day TTL) |
+| `GET` | `/stats/host` | Each machine's own processor, load, memory, swap and volume |
 | `GET` | `/stats/system` · `/stats/storage` | Docker disk usage · MinIO bucket totals |
 | `POST` | `/stats/invalidate` | Drop the Docker stats caches |
 | `GET` | `/logs` · `/logs/:container` | Loggable containers · SSE log stream (`?tail&follow=1&level&search&since&device`) |

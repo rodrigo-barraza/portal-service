@@ -5,6 +5,7 @@
 
 import http from "node:http";
 import type { DeviceEntry } from "../types.ts";
+import { DockerStatusError, DockerTimeoutError } from "./DockerErrors.ts";
 
 export interface DockerResponse {
   statusCode: number;
@@ -100,9 +101,7 @@ export class DockerClient {
       );
 
       clientRequest.setTimeout(timeoutMilliseconds, () => {
-        clientRequest.destroy(
-          new Error(`Docker API timeout after ${timeoutMilliseconds}ms`),
-        );
+        clientRequest.destroy(new DockerTimeoutError(timeoutMilliseconds));
       });
       clientRequest.on("error", reject);
       if (requestBody !== null) clientRequest.write(requestBody);
@@ -125,9 +124,7 @@ export class DockerClient {
       },
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw new Error(
-        `Docker API GET returned status ${response.statusCode}: ${response.body.substring(0, 200)}`,
-      );
+      throw new DockerStatusError(response.statusCode, response.body);
     }
     return response.body;
   }
@@ -179,15 +176,12 @@ export class DockerClient {
           const errorChunks: Buffer[] = [];
           clientResponse.on("data", (chunk: Buffer) => errorChunks.push(chunk));
           clientResponse.on("end", () => {
-            let message = `Docker API error: ${clientResponse.statusCode}`;
-            try {
-              message =
-                JSON.parse(Buffer.concat(errorChunks).toString("utf8"))
-                  .message || message;
-            } catch {
-              // Non-JSON error body — keep the status-code message
-            }
-            onError(new Error(message));
+            onError(
+              new DockerStatusError(
+                clientResponse.statusCode ?? 0,
+                Buffer.concat(errorChunks).toString("utf8"),
+              ),
+            );
             onEnd();
           });
           return;

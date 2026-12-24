@@ -1,277 +1,306 @@
-import logger from "../utils/logger.ts";
+// ─── Docker Stats ───────────────────────────────────────────
+// Every Docker host's containers, and the machines themselves. One timer
+// takes the figures; a request only makes sure the list is recent. A
+// device that does not answer keeps its last reading, marked stale, and
+// is asked less and less often.
+
+import { setTimeout as delay } from "node:timers/promises";
 import { getErrorMessage, seconds } from "@rodrigo-barraza/utilities-library";
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import { DEVICES } from "../config.ts";
+import type {
+  ContainerSnapshot,
+  ContainerStats,
+  DeviceEntry,
+  DeviceReading,
+  DeviceSpecs,
+  HostFigures,
+  HostReading,
+} from "../types.ts";
+import { createDedupedTtlCache } from "../utils/cache.ts";
+import logger from "../utils/logger.ts";
+import { describeDockerError } from "../wrappers/DockerErrors.ts";
 import ContainerMetricsService, {
   PERSIST_INTERVAL_MS,
 } from "./ContainerMetricsService.ts";
-import type {
-  DeviceEntry,
-  DeviceSpecs,
-  ContainerStats,
-  ContainerSnapshot,
-} from "../types.ts";
-import { createDedupedTtlCache } from "../utils/cache.ts";
-import { DockerClient } from "../wrappers/DockerClient.ts";
-import { DockerStatsParser } from "./docker/DockerStatsParser.ts";
+import { DeviceCollector } from "./docker/DeviceCollector.ts";
+import { limitDockerCalls } from "./docker/DockerCallLimit.ts";
 import { DockerSystemHelper } from "./docker/DockerSystemHelper.ts";
+import { HostReader } from "./docker/HostReader.ts";
 
-const STATS_CACHE_TTL_MS = 10_000;
-// System info fans out to Docker's /system/df — a disk-usage walk of every
-// image/volume that can take 30s+ on the NAS — so it is cached and
-// concurrent callers share one in-flight fetch.
-const SYSTEM_INFO_CACHE_TTL_MS = 60_000;
-const SYSTEM_REQUEST_TIMEOUT_MS = seconds(30);
-// Hardware specs come from the cheap /info call only (no /system/df walk)
-// and change rarely.
-const DEVICE_SPECS_CACHE_TTL_MS = 300_000;
-const HISTORY_INTERVAL_MS = 5_000;
+const COLLECT_INTERVAL_MS = seconds(5);
+// With nobody looking, a reading every 30 s feeds the stored history.
+const IDLE_COLLECT_INTERVAL_MS = seconds(30);
+const IDLE_AFTER_MS = seconds(120);
+/** Timer drift must not cost a whole interval. */
+const TIMER_SLACK_MS = seconds(2);
+
+// How old the list may be before a request asks for a new one, and how
+// long the request waits for it: briefly when there is one to show.
+const LIST_FRESH_MS = seconds(5);
+const LIST_WAIT_MS = seconds(2);
+const FIRST_LIST_WAIT_MS = seconds(10);
+const STALE_AFTER_MS = seconds(90);
+
+// /system/df walks every image and volume on the disk: 20–30 s on the NAS.
+const SYSTEM_INFO_CACHE_TTL_MS = seconds(600);
+const SYSTEM_REQUEST_TIMEOUT_MS = seconds(90);
+const SYSTEM_RETRY_MS = seconds(120);
+// Hardware specs come from the cheap /info call and change rarely.
+const DEVICE_SPECS_CACHE_TTL_MS = seconds(300);
+const DEVICE_SPECS_TIMEOUT_MS = seconds(5);
+
 const HISTORY_MAX_SAMPLES = 60;
 
-// Stale-on-error: a failed collection keeps serving the last good stats.
-const statsCache = createDedupedTtlCache({ serveStaleOnError: true });
+const NO_FIGURES: HostFigures = {
+  cores: null,
+  cpuPercent: null,
+  load: null,
+  uptimeSeconds: null,
+  memory: null,
+  swap: null,
+  volume: null,
+  sampledAt: null,
+};
+
+interface DockerDevice {
+  id: string;
+  device: DeviceEntry;
+}
+
+interface DeviceState {
+  collector: DeviceCollector;
+  history: ContainerSnapshot[];
+  persistedAt: number;
+}
+
+const states = new Map<string, DeviceState>();
+const hostReader = new HostReader();
+// Stale-on-error: a failed call keeps serving the last good answer.
 const systemInfoCache = createDedupedTtlCache({ serveStaleOnError: true });
 const deviceSpecsCache = createDedupedTtlCache({ serveStaleOnError: true });
+const systemFailures = new Map<string, { at: number; error: unknown }>();
 
-const cpuCounterMap = new Map<
-  string,
-  Map<string, { cpuTotal: number; systemTotal: number }>
->();
-const historyMap = new Map<string, ContainerSnapshot[]>();
-const lastPersistMap = new Map<string, number>();
-const collectingDevices = new Set<string>();
 let collectorTimer: ReturnType<typeof setInterval> | null = null;
+let hostSampledAt = 0;
+let lastDemandAt = 0;
 
-function getDockerDevices(): Array<{ id: string; device: DeviceEntry }> {
+function getDockerDevices(deviceId?: string): DockerDevice[] {
   return Object.entries(DEVICES)
-    .filter(([, deviceEntry]) => deviceEntry.dockerApi)
-    .map(([id, deviceEntry]) => ({ id, device: deviceEntry }));
+    .filter(
+      ([id, { dockerApi }]) => dockerApi && (!deviceId || id === deviceId),
+    )
+    .map(([id, device]) => ({ id, device }));
+}
+
+function stateOf(deviceId: string): DeviceState {
+  let state = states.get(deviceId);
+  if (!state) {
+    state = {
+      collector: new DeviceCollector(deviceId),
+      history: [],
+      persistedAt: 0,
+    };
+    states.set(deviceId, state);
+  }
+  return state;
+}
+
+function collectorOf(deviceId: string): DeviceCollector {
+  return stateOf(deviceId).collector;
+}
+
+function isIdle(): boolean {
+  return Date.now() - lastDemandAt > IDLE_AFTER_MS;
 }
 
 function byName(first: ContainerStats, second: ContainerStats): number {
   return first.name.localeCompare(second.name);
 }
 
-export default class DockerStatsService {
-  public static async getAll(deviceId?: string): Promise<ContainerStats[]> {
-    const devices = getDockerDevices();
-    const targets = deviceId
-      ? devices.filter((deviceEntry) => deviceEntry.id === deviceId)
-      : devices;
+/** The unix socket belongs to the machine this service runs beside. */
+function isLocal(device: DeviceEntry): boolean {
+  return device.dockerApi?.startsWith("unix://") ?? false;
+}
 
-    const results = await Promise.all(
-      targets.map((target) =>
-        DockerStatsService._getAllForDevice(target.id, target.device),
+export default class DockerStatsService {
+  /** Every container of the Docker hosts (or of one), by name. */
+  public static async getAll(deviceId?: string): Promise<ContainerStats[]> {
+    const devices = getDockerDevices(deviceId);
+    await Promise.all(devices.map(DockerStatsService._ensureList));
+    return devices
+      .flatMap(({ id, device }) => collectorOf(id).containers(device))
+      .sort(byName);
+  }
+
+  /** How the last look at each Docker host went; no Docker call. */
+  public static getDeviceReadings(deviceId?: string): DeviceReading[] {
+    return getDockerDevices(deviceId).map(({ id, device }) => {
+      const { reachable, error, listedAt } = collectorOf(id);
+      return {
+        deviceId: id,
+        name: device.name,
+        reachable,
+        error,
+        sampledAt: listedAt > 0 ? new Date(listedAt).toISOString() : null,
+        stale:
+          listedAt > 0 &&
+          (!reachable || Date.now() - listedAt > STALE_AFTER_MS),
+      };
+    });
+  }
+
+  /** Somebody is looking at the figures: collect at the short interval. */
+  public static noteDemand(): void {
+    const wasIdle = isIdle();
+    lastDemandAt = Date.now();
+    if (wasIdle && collectorTimer) DockerStatsService._tick();
+  }
+
+  private static async _ensureList({
+    id,
+    device,
+  }: DockerDevice): Promise<void> {
+    const collector = collectorOf(id);
+    const current = collector.listedAt > collector.expiredAt;
+    const age = Date.now() - collector.listedAt;
+    if (current && age <= LIST_FRESH_MS) return;
+    if (Date.now() < collector.retryAt) return;
+    await Promise.race([
+      collector.list(device),
+      delay(current ? LIST_WAIT_MS : FIRST_LIST_WAIT_MS, undefined, {
+        ref: false,
+      }),
+    ]);
+  }
+
+  /** Take one device's figures, and keep them for the charts. */
+  public static async _collect(target: DockerDevice): Promise<void> {
+    const state = stateOf(target.id);
+    const containers = await state.collector.collect(target.device, async () =>
+      DockerStatsService._getSpecs(target).then(
+        (specs) => specs.memoryBytes || null,
       ),
     );
-    return results.flat().sort(byName);
+    if (containers) DockerStatsService._record(target.id, state, containers);
   }
 
-  private static async _getAllForDevice(
+  /** Into the ring buffer, and every 30 s into the stored metrics. */
+  private static _record(
     deviceId: string,
-    deviceEntry: DeviceEntry,
-  ): Promise<ContainerStats[]> {
-    try {
-      return await statsCache.get(deviceId, STATS_CACHE_TTL_MS, () =>
-        DockerStatsService._fetchAllForDevice(deviceId, deviceEntry),
-      );
-    } catch {
-      // No stale data available for this device — degrade to an empty list.
-      return [];
-    }
-  }
-
-  private static async _fetchAllForDevice(
-    deviceId: string,
-    deviceEntry: DeviceEntry,
-  ): Promise<ContainerStats[]> {
-    try {
-      const containers = await DockerClient.dockerGetJson<
-        Record<string, unknown>[]
-      >(deviceEntry, "/containers/json?all=true");
-
-      if (!cpuCounterMap.has(deviceId)) {
-        cpuCounterMap.set(deviceId, new Map());
-      }
-      const deviceCounters = cpuCounterMap.get(deviceId)!;
-
-      const stats = await Promise.all(
-        containers.map(
-          async (containerEntry): Promise<ContainerStats | null> => {
-            if (containerEntry.State !== "running") {
-              return DockerStatsParser.buildStoppedSkeleton(
-                containerEntry,
-                deviceId,
-              );
-            }
-
-            const containerId = String(containerEntry.Id);
-            try {
-              const rawStats = await DockerClient.dockerGetJson<
-                Record<string, unknown>
-              >(
-                deviceEntry,
-                `/containers/${containerId}/stats?stream=false&one-shot=true`,
-              );
-
-              const parsedStats = DockerStatsParser.parseStats(
-                containerEntry,
-                rawStats,
-                deviceId,
-                deviceCounters.get(containerId),
-              );
-
-              // CPU% is a delta against this container's previous sample
-              const rawCpuStats = rawStats.cpu_stats as
-                Record<string, unknown> | undefined;
-              const rawCpuUsage = rawCpuStats?.cpu_usage as
-                Record<string, unknown> | undefined;
-              deviceCounters.set(containerId, {
-                cpuTotal: (rawCpuUsage?.total_usage as number) || 0,
-                systemTotal: (rawCpuStats?.system_cpu_usage as number) || 0,
-              });
-
-              return parsedStats;
-            } catch (error: unknown) {
-              logger.warn(
-                `[DockerStats:${deviceId}] Failed to get stats for ${(containerEntry.Names as string[] | undefined)?.[0]}: ${getErrorMessage(error)}`,
-              );
-              return null;
-            }
+    state: DeviceState,
+    containers: ContainerStats[],
+  ): void {
+    const now = Date.now();
+    state.history.push({
+      timestamp: new Date(now).toISOString(),
+      containers: Object.fromEntries(
+        containers.map((entry) => [
+          entry.name,
+          {
+            cpu: entry.cpu.percent,
+            memoryUsed: entry.memory.used,
+            memoryLimit: entry.memory.limit,
+            memoryPercent: entry.memory.percent,
+            blockRead: entry.blockIO.read,
+            blockWrite: entry.blockIO.write,
+            netRx: entry.network.rx,
+            netTx: entry.network.tx,
+            pids: entry.pids,
           },
-        ),
-      );
+        ]),
+      ),
+    });
+    if (state.history.length > HISTORY_MAX_SAMPLES) state.history.shift();
 
-      const activeIds = new Set(
-        containers.map((containerEntry) => String(containerEntry.Id)),
-      );
-      for (const id of deviceCounters.keys()) {
-        if (!activeIds.has(id)) deviceCounters.delete(id);
-      }
-
-      return stats
-        .filter((entry): entry is ContainerStats => entry !== null)
-        .sort(byName);
-    } catch (error: unknown) {
-      logger.error(
-        `[DockerStats:${deviceId}] Failed to collect stats: ${getErrorMessage(error)}`,
-      );
-      throw error;
-    }
+    if (now - state.persistedAt < PERSIST_INTERVAL_MS - TIMER_SLACK_MS) return;
+    state.persistedAt = now;
+    ContainerMetricsService.persistSnapshot(deviceId, containers).catch(
+      (error: unknown) => {
+        logger.warn(
+          `[DockerStats:${deviceId}] Metrics persist failed: ${getErrorMessage(error)}`,
+        );
+      },
+    );
   }
 
   public static getHistory(
     deviceId?: string,
   ): Record<string, ContainerSnapshot[]> {
-    if (deviceId) {
-      return { [deviceId]: historyMap.get(deviceId) || [] };
+    if (deviceId) return { [deviceId]: states.get(deviceId)?.history ?? [] };
+    return Object.fromEntries(
+      [...states]
+        .filter(([, { history }]) => history.length > 0)
+        .map(([id, { history }]) => [id, history]),
+    );
+  }
+
+  /** The containers changed under the last list: the next request takes a new one. */
+  public static expireLists(deviceId?: string): void {
+    for (const { id } of getDockerDevices(deviceId)) {
+      const collector = collectorOf(id);
+      collector.expiredAt = Date.now();
+      collector.retryAt = 0;
     }
-    return Object.fromEntries(historyMap);
   }
 
   public static invalidate(deviceId?: string): void {
-    if (deviceId) {
-      statsCache.delete(deviceId);
-      systemInfoCache.delete(deviceId);
-    } else {
-      statsCache.clear();
-      systemInfoCache.clear();
+    DockerStatsService.expireLists(deviceId);
+    for (const { id } of getDockerDevices(deviceId)) {
+      systemInfoCache.delete(id);
+      systemFailures.delete(id);
     }
   }
 
-  /** Start the ring-buffer collector; index.ts stops it on shutdown. */
+  /** Start collecting; index.ts stops it on shutdown. */
   public static startCollector(): void {
     if (collectorTimer) return;
-
-    void DockerStatsService._collectSnapshot();
+    DockerStatsService._tick();
     collectorTimer = setInterval(
-      () => void DockerStatsService._collectSnapshot(),
-      HISTORY_INTERVAL_MS,
+      () => DockerStatsService._tick(),
+      COLLECT_INTERVAL_MS,
     );
-
     logger.info(
-      `[DockerStats] Ring buffer collector started — ${getDockerDevices().length} Docker host(s) (every ${HISTORY_INTERVAL_MS / 1000}s, ${HISTORY_MAX_SAMPLES} max samples)`,
+      `[DockerStats] Collector started: ${getDockerDevices().length} Docker host(s), every ${COLLECT_INTERVAL_MS / 1000}s while watched, else every ${IDLE_COLLECT_INTERVAL_MS / 1000}s`,
     );
   }
 
   public static stopCollector(): void {
-    if (collectorTimer) {
-      clearInterval(collectorTimer);
-      collectorTimer = null;
+    if (!collectorTimer) return;
+    clearInterval(collectorTimer);
+    collectorTimer = null;
+  }
+
+  /** Look at every device that is due, not still busy, and not backing off. */
+  public static _tick(): void {
+    const now = Date.now();
+    const interval = isIdle() ? IDLE_COLLECT_INTERVAL_MS : COLLECT_INTERVAL_MS;
+    const isDue = (last: number) => now - last >= interval - TIMER_SLACK_MS;
+
+    if (isDue(hostSampledAt)) {
+      hostSampledAt = now;
+      void hostReader.read(0);
+    }
+    for (const target of getDockerDevices()) {
+      const { busy, retryAt, roundAt } = collectorOf(target.id);
+      if (busy || now < retryAt || !isDue(roundAt)) continue;
+      void DockerStatsService._collect(target);
     }
   }
 
-  public static async _collectSnapshot(): Promise<void> {
-    await Promise.all(
-      getDockerDevices().map(({ id, device }) =>
-        DockerStatsService._collectDeviceSnapshot(id, device),
-      ),
-    );
-  }
+  // ── Machines ──────────────────────────────────────────────
 
-  /**
-   * Sample one device into its ring buffer. Always a fresh fetch (and it
-   * refreshes the route cache): reading through the 10s cache on a 5s
-   * cadence recorded every other sample as a duplicate of the last one.
-   * A device still busy with the previous tick (a stalled NAS) is skipped
-   * rather than stacking another full fan-out on top of it.
-   */
-  public static async _collectDeviceSnapshot(
-    deviceId: string,
-    device: DeviceEntry,
-  ): Promise<void> {
-    if (collectingDevices.has(deviceId)) return;
-    collectingDevices.add(deviceId);
-
-    try {
-      const stats = await DockerStatsService._fetchAllForDevice(
-        deviceId,
-        device,
+  private static _getSpecs({ id, device }: DockerDevice): Promise<DeviceSpecs> {
+    return deviceSpecsCache.get(id, DEVICE_SPECS_CACHE_TTL_MS, () => {
+      const { retryAt, error } = collectorOf(id);
+      if (Date.now() < retryAt) throw new Error(error ?? "Docker is away");
+      return limitDockerCalls(
+        id,
+        () =>
+          DockerSystemHelper.getSpecsForDevice(device, DEVICE_SPECS_TIMEOUT_MS),
+        { urgent: true },
       );
-      statsCache.set(deviceId, stats);
-
-      const snapshot: ContainerSnapshot = {
-        timestamp: new Date().toISOString(),
-        containers: {},
-      };
-      for (const containerStats of stats) {
-        snapshot.containers[containerStats.name] = {
-          cpu: containerStats.cpu.percent,
-          memoryUsed: containerStats.memory.used,
-          memoryLimit: containerStats.memory.limit,
-          memoryPercent: containerStats.memory.percent,
-          blockRead: containerStats.blockIO.read,
-          blockWrite: containerStats.blockIO.write,
-          netRx: containerStats.network.rx,
-          netTx: containerStats.network.tx,
-          pids: containerStats.pids,
-        };
-      }
-
-      const history = historyMap.get(deviceId) ?? [];
-      history.push(snapshot);
-      if (history.length > HISTORY_MAX_SAMPLES)
-        history.splice(0, history.length - HISTORY_MAX_SAMPLES);
-      historyMap.set(deviceId, history);
-
-      const now = Date.now();
-      if (now - (lastPersistMap.get(deviceId) || 0) >= PERSIST_INTERVAL_MS) {
-        lastPersistMap.set(deviceId, now);
-        ContainerMetricsService.persistSnapshot(deviceId, stats).catch(
-          (error: unknown) => {
-            logger.warn(
-              `[DockerStats:${deviceId}] Metrics persist failed: ${getErrorMessage(error)}`,
-            );
-          },
-        );
-      }
-    } catch (error: unknown) {
-      logger.warn(
-        `[DockerStats:${deviceId}] Snapshot failed: ${getErrorMessage(error)}`,
-      );
-    } finally {
-      collectingDevices.delete(deviceId);
-    }
+    });
   }
 
   /**
@@ -280,66 +309,160 @@ export default class DockerStatsService {
    */
   public static async getDeviceSpecs(): Promise<Record<string, DeviceSpecs>> {
     const settled = await Promise.allSettled(
-      getDockerDevices().map(async ({ id, device }) => {
-        const specs = await deviceSpecsCache.get(
-          id,
-          DEVICE_SPECS_CACHE_TTL_MS,
-          () => DockerSystemHelper.getSpecsForDevice(device),
-        );
-        return [id, specs] as const;
-      }),
+      getDockerDevices().map(
+        async (target) =>
+          [target.id, await DockerStatsService._getSpecs(target)] as const,
+      ),
     );
+    return Object.fromEntries(
+      settled.flatMap((result) =>
+        result.status === "fulfilled" ? [result.value] : [],
+      ),
+    );
+  }
 
-    const specsByDevice: Record<string, DeviceSpecs> = {};
-    for (const result of settled) {
-      if (result.status === "fulfilled") {
-        specsByDevice[result.value[0]] = result.value[1];
-      }
+  /** The machines themselves, without a walk of Docker's disk. */
+  public static getHosts(): Promise<HostReading[]> {
+    return Promise.all(
+      getDockerDevices().map((target) =>
+        isLocal(target.device)
+          ? DockerStatsService._readLocalHost(target)
+          : DockerStatsService._readRemoteHost(target),
+      ),
+    );
+  }
+
+  private static async _readLocalHost({
+    id,
+    device,
+  }: DockerDevice): Promise<HostReading> {
+    const figures = await hostReader.read(COLLECT_INTERVAL_MS);
+    const reachable = figures.memory !== null || figures.cores !== null;
+    return {
+      deviceId: id,
+      name: device.name,
+      scope: "host",
+      reachable,
+      error: reachable
+        ? null
+        : "This machine's own figures cannot be read from here.",
+      ...figures,
+    };
+  }
+
+  private static async _readRemoteHost(
+    target: DockerDevice,
+  ): Promise<HostReading> {
+    const identity = {
+      deviceId: target.id,
+      name: target.device.name,
+      scope: "docker" as const,
+    };
+    const collector = collectorOf(target.id);
+    // Its specs may be cached from before it went away.
+    const away = !collector.reachable && collector.retryAt > 0;
+    try {
+      if (away) throw new Error("away");
+      const specs = await DockerStatsService._getSpecs(target);
+      const total = specs.memoryBytes;
+      return {
+        ...identity,
+        reachable: true,
+        error: null,
+        ...NO_FIGURES,
+        cores: specs.cpus || null,
+        memory: total
+          ? { total, used: null, available: null, percent: null }
+          : null,
+        sampledAt: specs.collectedAt,
+      };
+    } catch (error: unknown) {
+      return {
+        ...identity,
+        reachable: false,
+        error: away ? collector.error : describeDockerError(error),
+        ...NO_FIGURES,
+      };
     }
-    return specsByDevice;
   }
 
-  public static getSystemInfo(deviceId?: string): Promise<unknown> {
-    return systemInfoCache.get(
-      deviceId || "__all__",
-      SYSTEM_INFO_CACHE_TTL_MS,
-      () => DockerStatsService._fetchSystemInfo(deviceId),
-    );
+  // ── Docker's disk ─────────────────────────────────────────
+
+  /**
+   * One device's disk walk: a good answer stands for ten minutes. A failed
+   * one is remembered as a failure, so a page that keeps asking does not
+   * start walk after walk on a disk that is already too slow.
+   */
+  private static _walkDisk({
+    id,
+    device,
+  }: DockerDevice): Promise<Record<string, unknown>> {
+    return systemInfoCache.get(id, SYSTEM_INFO_CACHE_TTL_MS, async () => {
+      const failure = systemFailures.get(id);
+      if (failure && Date.now() - failure.at < SYSTEM_RETRY_MS) {
+        throw failure.error;
+      }
+      try {
+        const info = await limitDockerCalls(id, () =>
+          DockerSystemHelper.getSystemInfoForDevice(
+            id,
+            device,
+            SYSTEM_REQUEST_TIMEOUT_MS,
+          ),
+        );
+        systemFailures.delete(id);
+        return info;
+      } catch (error: unknown) {
+        logger.warn(
+          `[DockerStats:${id}] Disk walk failed: ${getErrorMessage(error)}`,
+        );
+        systemFailures.set(id, { at: Date.now(), error });
+        throw error;
+      }
+    });
   }
 
-  private static async _fetchSystemInfo(deviceId?: string) {
-    const devices = getDockerDevices();
-
-    if (deviceId) {
-      const target = devices.find((deviceEntry) => deviceEntry.id === deviceId);
-      if (!target)
-        throw new HttpError(`Unknown Docker device: ${deviceId}`, 404);
-      return DockerSystemHelper.getSystemInfoForDevice(
-        target.id,
-        target.device,
-        SYSTEM_REQUEST_TIMEOUT_MS,
+  /** One device's disk use, or a 502 that says why there is none. */
+  public static async getSystemInfo(
+    deviceId: string,
+  ): Promise<Record<string, unknown>> {
+    const [target] = getDockerDevices(deviceId);
+    if (!target) throw new HttpError(`Unknown Docker device: ${deviceId}`, 404);
+    try {
+      return await DockerStatsService._walkDisk(target);
+    } catch (error: unknown) {
+      throw new HttpError(
+        `Docker's disk use could not be read. ${target.device.name}: ${describeDockerError(error)}`,
+        502,
       );
     }
+  }
 
-    const results = await Promise.allSettled(
-      devices.map(async (deviceTarget) => ({
-        deviceName: deviceTarget.device.name,
-        ...(await DockerSystemHelper.getSystemInfoForDevice(
-          deviceTarget.id,
-          deviceTarget.device,
-          SYSTEM_REQUEST_TIMEOUT_MS,
-        )),
-      })),
+  /** Every device that answered, and a sentence for each that did not. */
+  public static async getAllSystemInfo(): Promise<{
+    systems: Record<string, unknown>[];
+    failures: string[];
+  }> {
+    const devices = getDockerDevices();
+    const settled = await Promise.allSettled(
+      devices.map((target) => DockerStatsService._walkDisk(target)),
     );
-
-    return results
-      .filter(
-        (
-          result,
-        ): result is PromiseFulfilledResult<
-          Record<string, unknown> & { deviceName: string }
-        > => result.status === "fulfilled",
-      )
-      .map((result) => result.value);
+    const systems: Record<string, unknown>[] = [];
+    const failures: string[] = [];
+    settled.forEach((result, index) => {
+      const { name } = devices[index].device;
+      if (result.status === "fulfilled") {
+        systems.push({ deviceName: name, ...result.value });
+      } else {
+        failures.push(`${name}: ${describeDockerError(result.reason)}`);
+      }
+    });
+    if (systems.length === 0 && failures.length > 0) {
+      throw new HttpError(
+        `Docker's disk use could not be read. ${failures.join(" ")}`,
+        502,
+      );
+    }
+    return { systems, failures };
   }
 }

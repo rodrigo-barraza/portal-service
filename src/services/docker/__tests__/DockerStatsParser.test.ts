@@ -23,7 +23,11 @@ describe("DockerStatsParser", () => {
         RW: true,
       },
     ],
-    Labels: { "com.docker.compose.project": "my-project" },
+    Labels: {
+      "com.docker.compose.project": "my-project",
+      "com.docker.compose.config-hash": "19b9527376ca9c11",
+      "org.opencontainers.image.description": "A long text nobody reads here",
+    },
   };
 
   describe("buildStoppedSkeleton", () => {
@@ -63,100 +67,86 @@ describe("DockerStatsParser", () => {
       expect(result.memory.used).toBe(0);
       expect(result.network.rx).toBe(0);
       expect(result.blockIO.read).toBe(0);
+      expect(result.statsAvailable).toBe(false);
+      expect(result.statsError).toBeNull();
+      expect(result.network.rxRate).toBeNull();
+      expect(result.memoryDetail.swap).toBeNull();
     });
   });
 
-  describe("parseStats", () => {
-    it("should correctly calculate CPU, memory, network, and block IO metrics", () => {
-      const mockRawStats = {
-        cpu_stats: {
-          cpu_usage: {
-            total_usage: 500000000,
-            percpu_usage: [250000000, 250000000],
-          },
-          system_cpu_usage: 10000000000,
-          online_cpus: 2,
-          throttling_data: {
-            periods: 10,
-            throttled_periods: 2,
-            throttled_time: 2000,
-          },
+  describe("parseFigures", () => {
+    // Docker 24 on cgroup v1, as the NAS answers (trimmed).
+    const rawStats = {
+      read: "2026-12-23T21:33:10.000Z",
+      cpu_stats: {
+        cpu_usage: {
+          total_usage: 500000000,
+          percpu_usage: [250000000, 250000000],
         },
-        memory_stats: {
-          usage: 150000000,
-          limit: 1000000000,
-          max_usage: 200000000,
-          stats: {
-            cache: 50000000,
-            rss: 100000000,
-            swap: 0,
-          },
+        system_cpu_usage: 10000000000,
+        online_cpus: 2,
+        throttling_data: {
+          periods: 10,
+          throttled_periods: 2,
+          throttled_time: 2000,
         },
-        networks: {
-          eth0: {
-            rx_bytes: 1000,
-            tx_bytes: 2000,
-            rx_packets: 10,
-            tx_packets: 20,
-            rx_dropped: 0,
-            tx_dropped: 0,
-            rx_errors: 0,
-            tx_errors: 0,
-          },
-          eth1: {
-            rx_bytes: 500,
-            tx_bytes: 500,
-            rx_packets: 5,
-            tx_packets: 5,
-            rx_dropped: 0,
-            tx_dropped: 0,
-            rx_errors: 0,
-            tx_errors: 0,
-          },
+      },
+      memory_stats: {
+        usage: 150000000,
+        limit: 1000000000,
+        max_usage: 200000000,
+        stats: {
+          cache: 50000000,
+          rss: 100000000,
+          inactive_file: 1,
+          total_inactive_file: 30000000,
         },
-        blkio_stats: {
-          io_service_bytes_recursive: [
-            { op: "read", value: 10000 },
-            { op: "write", value: 20000 },
-          ],
+      },
+      networks: {
+        eth0: {
+          rx_bytes: 1000,
+          tx_bytes: 2000,
+          rx_packets: 10,
+          tx_packets: 20,
         },
-        pids_stats: {
-          current: 12,
-        },
-      };
-
-      const mockPreviousCpuState = {
-        cpuTotal: 400000000,
-        systemTotal: 9000000000,
-      };
-
-      const result = DockerStatsParser.parseStats(
-        mockContainerDetails,
-        mockRawStats,
-        "my-device-id",
-        mockPreviousCpuState,
+        eth1: { rx_bytes: 500, tx_bytes: 500, rx_packets: 5, tx_packets: 5 },
+      },
+      blkio_stats: {
+        io_service_bytes_recursive: [
+          { op: "Read", value: 10000 },
+          { op: "Write", value: 20000 },
+          { op: "Total", value: 30000 },
+        ],
+      },
+      pids_stats: { current: 12 },
+    };
+    const previous = {
+      cpuTotal: 400000000,
+      systemTotal: 9000000000,
+      received: 500,
+      sent: 2500,
+      at: Date.parse("2026-12-23T21:33:05.000Z"),
+    };
+    const parse = (
+      raw: Record<string, unknown>,
+      context: Parameters<typeof DockerStatsParser.parseFigures>[2] = {},
+    ) =>
+      DockerStatsParser.parseFigures(
+        raw,
+        DockerStatsParser.counters(raw),
+        context,
       );
 
-      // CPU calculations:
-      // cpuDelta = 500000000 - 400000000 = 100000000
-      // systemDelta = 10000000000 - 9000000000 = 1000000000
-      // online_cpus = 2
-      // computedCpuPercent = (100000000 / 1000000000) * 2 * 100 = 20%
-      expect(result.cpu.percent).toBe(20);
-      expect(result.cpu.cores).toBe(2);
-
-      // Memory calculations:
-      // memoryActualUsed = usage (150000000) - cache (50000000) = 100000000
-      // memoryLimit = 1000000000
-      // memoryPercent = (100000000 / 1000000000) * 100 = 10%
-      expect(result.memory.used).toBe(100000000);
-      expect(result.memory.limit).toBe(1000000000);
-      expect(result.memory.percent).toBe(10);
-
-      // Network aggregation:
-      // eth0 (1000 rx, 2000 tx) + eth1 (500 rx, 500 tx) = 1500 rx, 2500 tx
-      expect(result.network.rx).toBe(1500);
-      expect(result.network.tx).toBe(2500);
+    it("reads processor, network, disk and process figures", () => {
+      const result = parse(rawStats, { previous });
+      // (100 ms of processor / 1000 ms of machine) * 2 cores
+      expect(result.cpu).toEqual({ percent: 20, cores: 2 });
+      expect(result.cpuThrottling).toEqual({
+        periods: 10,
+        throttledPeriods: 2,
+        throttledTimeNs: 2000,
+      });
+      expect(result.network).toMatchObject({ rx: 1500, tx: 2500 });
       expect(result.network.interfaces.eth0).toEqual({
         rxBytes: 1000,
         txBytes: 2000,
@@ -167,20 +157,94 @@ describe("DockerStatsParser", () => {
         rxErrors: 0,
         txErrors: 0,
       });
-
-      // Block IO parsing:
-      expect(result.blockIO.read).toBe(10000);
-      expect(result.blockIO.write).toBe(20000);
-
-      // PIDs parsing:
+      expect(result.blockIO).toEqual({ read: 10000, write: 20000 });
       expect(result.pids).toBe(12);
+    });
 
-      // Throttling:
-      expect(result.cpuThrottling).toEqual({
-        periods: 10,
-        throttledPeriods: 2,
-        throttledTimeNs: 2000,
+    it("takes off the inactive file cache alone, as docker stats does", () => {
+      expect(parse(rawStats).memory.used).toBe(120000000);
+      expect(parse(rawStats).memory.percent).toBe(12);
+      expect(parse(rawStats).memoryDetail.cache).toBe(50000000);
+    });
+
+    it("reads cgroup v2's names", () => {
+      const { memory, memoryDetail } = parse({
+        ...rawStats,
+        memory_stats: {
+          usage: 150000000,
+          limit: 1000000000,
+          stats: { anon: 90000000, file: 45000000, inactive_file: 40000000 },
+        },
       });
+      expect(memory.used).toBe(110000000);
+      expect(memoryDetail).toMatchObject({ rss: 90000000, cache: 45000000 });
+    });
+
+    it("never goes below zero when the cache is larger than the usage", () => {
+      const { memory } = parse({
+        ...rawStats,
+        memory_stats: {
+          usage: 1000,
+          limit: 5000,
+          stats: { total_inactive_file: 2000 },
+        },
+      });
+      expect(memory.used).toBe(1000);
+    });
+
+    it("tells a limit of its own from the host's RAM", () => {
+      const limited = (hostMemory: number | null) =>
+        parse(rawStats, { hostMemory }).memory.limited;
+      expect(limited(8000000000)).toBe(true);
+      expect(limited(1000000000)).toBe(false);
+      expect(limited(null)).toBe(false);
+    });
+
+    it("says null for swap unless Docker reports it", () => {
+      expect(parse(rawStats).memoryDetail.swap).toBeNull();
+      const reported = {
+        ...rawStats,
+        memory_stats: { ...rawStats.memory_stats, stats: { swap: 0 } },
+      };
+      expect(parse(reported).memoryDetail.swap).toBe(0);
+    });
+
+    it("gives rates between two samples, and none without", () => {
+      expect(parse(rawStats, { previous }).network).toMatchObject({
+        rxRate: 200,
+        txRate: 0,
+      });
+      expect(parse(rawStats).network).toMatchObject({
+        rxRate: null,
+        txRate: null,
+      });
+    });
+
+    it("gives no rate after a counter reset", () => {
+      const reset = { ...previous, received: 9999 };
+      expect(parse(rawStats, { previous: reset }).network.rxRate).toBeNull();
+    });
+
+    it("gives no rate for a container on the host's network", () => {
+      const { networks: _networks, ...onHost } = rawStats;
+      const sample = DockerStatsParser.counters(onHost);
+      expect(sample.received).toBeNull();
+      expect(
+        parse(onHost, { previous: { ...sample, at: sample.at - 5000 } }).network
+          .rxRate,
+      ).toBeNull();
+    });
+
+    it("knows Docker's empty answer from a measurement", () => {
+      expect(DockerStatsParser.hasFigures(rawStats)).toBe(true);
+      expect(
+        DockerStatsParser.hasFigures({
+          read: "0001-01-01T00:00:00Z",
+          name: "/notes-service",
+          cpu_stats: { cpu_usage: { total_usage: 0 } },
+          memory_stats: {},
+        }),
+      ).toBe(false);
     });
   });
 });
