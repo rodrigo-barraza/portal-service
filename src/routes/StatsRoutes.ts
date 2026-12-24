@@ -60,7 +60,7 @@ router.get("/containers/metrics", async (req: Request, res: Response) => {
 });
 
 router.post("/invalidate", (_req: Request, res: Response) => {
-  DockerStatsService.invalidate();
+  DockerStatsService.expireLists();
   res.json({ ok: true });
 });
 

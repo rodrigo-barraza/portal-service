@@ -7,8 +7,6 @@ import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import { PROJECTS } from "../config.ts";
 import type { ProjectEntry } from "../types.ts";
-import DockerStatsService from "../services/DockerStatsService.ts";
-import ServiceRegistryService from "../services/ServiceRegistryService.ts";
 import {
   CONTAINER_ACTIONS,
   resolveDockerDevice,
@@ -18,14 +16,11 @@ import {
   withContainer,
   type DockerTarget,
 } from "../services/docker/ContainerGuard.ts";
-import {
-  getPreviousImage,
-  rollbackToPreviousImage,
-  type PreviousImageInfo,
-} from "../services/docker/ContainerRollback.ts";
-import { limitDockerCalls } from "../services/docker/DockerCallLimit.ts";
+import { rollbackToPreviousImage } from "../services/docker/ContainerRollback.ts";
+import { rollbackStatusOf } from "../services/docker/RollbackAvailability.ts";
 import logger from "../utils/logger.ts";
 import { routeParam } from "../utils/http.ts";
+import { containerChanged } from "./helpers/ContainerChange.ts";
 
 const router = Router();
 
@@ -33,12 +28,6 @@ interface ContainerTarget {
   service: ProjectEntry;
   dockerProject: string;
   docker: DockerTarget;
-}
-
-/** The containers changed: neither page may answer from before that. */
-function afterAction(deviceId: string): void {
-  DockerStatsService.expireLists(deviceId);
-  ServiceRegistryService.scheduleRecheck();
 }
 
 /** The project, its container name, and its Docker host — or a 404/400. */
@@ -75,7 +64,7 @@ for (const action of CONTAINER_ACTIONS) {
       dockerProject,
       action,
       service.name,
-    ).finally(() => afterAction(docker.id));
+    ).finally(() => containerChanged(docker, dockerProject));
     res.json({
       success: true,
       service: service.name,
@@ -85,57 +74,14 @@ for (const action of CONTAINER_ACTIONS) {
   });
 }
 
-interface RollbackStatus {
-  available: boolean;
-  reason?: string;
-  service?: string;
-  device?: string;
-  previousImage?: PreviousImageInfo;
-}
-
-/** Whether a project's container has a `:previous` image to roll back to. */
-async function rollbackStatus(service: ProjectEntry): Promise<RollbackStatus> {
-  if (!service.dockerProject) {
-    return { available: false, reason: "Not a containerized service" };
-  }
-  const target = resolveDockerDevice(service.device);
-  if (!target) {
-    return { available: false, reason: "No Docker API configured" };
-  }
-
-  const imageName = service.dockerProject;
-  let previousImage;
-  try {
-    previousImage = await limitDockerCalls(target.id, () =>
-      getPreviousImage(target.device, imageName),
-    );
-  } catch (error: unknown) {
-    logger.warn(
-      `[Rollback] Status check failed for ${service.name}: ${getErrorMessage(error)}`,
-    );
-    previousImage = null;
-  }
-
-  if (!previousImage) {
-    return { available: false, reason: "No previous image found" };
-  }
-  return {
-    available: true,
-    service: service.name,
-    device: target.id,
-    previousImage,
-  };
-}
-
 // Every containerized project at once, keyed by project id — the Containers
-// and Projects pages ask for all of them on load, which as one request per
-// card was ~44 round trips (each a Docker image inspect).
+// and Projects pages ask for all of them on load.
 router.get("/rollback-status", async (_req: Request, res: Response) => {
   const containerized = Object.entries(PROJECTS).filter(
     ([, service]) => service.dockerProject,
   );
   const statuses = await Promise.all(
-    containerized.map(([, service]) => rollbackStatus(service)),
+    containerized.map(([, service]) => rollbackStatusOf(service)),
   );
   res.json(
     Object.fromEntries(
@@ -150,7 +96,7 @@ router.get("/:id/rollback-status", async (req: Request, res: Response) => {
   if (!service) {
     throw new HttpError(`Unknown service: ${id}`, 404);
   }
-  res.json(await rollbackStatus(service));
+  res.json(await rollbackStatusOf(service));
 });
 
 router.post("/:id/rollback", async (req: Request, res: Response) => {
@@ -163,8 +109,10 @@ router.post("/:id/rollback", async (req: Request, res: Response) => {
       docker,
       dockerProject,
       "rollback",
-      (container) =>
-        rollbackToPreviousImage(docker.device, dockerProject, container),
+      (container, hold) =>
+        rollbackToPreviousImage(docker.device, dockerProject, container, {
+          hold,
+        }),
     );
   } catch (error: unknown) {
     logger.error(
@@ -172,7 +120,7 @@ router.post("/:id/rollback", async (req: Request, res: Response) => {
     );
     throw error;
   } finally {
-    afterAction(docker.id);
+    containerChanged(docker, dockerProject);
   }
 
   logger.success(`[Rollback] ${service.name}: ${message}`);

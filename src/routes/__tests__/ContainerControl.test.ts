@@ -98,6 +98,25 @@ describe("the portal's own container", () => {
   });
 });
 
+describe("what an action leaves to be read again", () => {
+  it("is the list and what can be rolled back, by either road", async () => {
+    const offered = async () => {
+      const response = await fetch(`${base}/services/notes/rollback-status`);
+      return ((await response.json()) as { available: boolean }).available;
+    };
+    engine.images.set("sha-old", { config: {} });
+    expect(await offered()).toBe(false);
+    engine.tags.set("notes-service:previous", "sha-old");
+    expect(await offered()).toBe(false);
+    await post("/containers/notes-service/restart?device=synology");
+    expect(await offered()).toBe(true);
+    engine.tags.delete("notes-service:previous");
+    await post("/services/notes/restart");
+    expect(await offered()).toBe(false);
+    expect(expireLists.mock.calls).toEqual([["synology"], ["synology"]]);
+  });
+});
+
 describe("two roads to one container", () => {
   it("share the lock", async () => {
     let release = () => {};

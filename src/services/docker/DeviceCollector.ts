@@ -8,12 +8,17 @@
 import type { ContainerStats, DeviceEntry } from "../../types.ts";
 import { getErrorMessage, seconds } from "@rodrigo-barraza/utilities-library";
 import logger from "../../utils/logger.ts";
-import { DockerClient } from "../../wrappers/DockerClient.ts";
+import {
+  DockerClient,
+  type DockerCallOptions,
+} from "../../wrappers/DockerClient.ts";
 import {
   DockerTimeoutError,
   describeDockerError,
 } from "../../wrappers/DockerErrors.ts";
+import { BackgroundReading } from "./BackgroundReading.ts";
 import { LifecycleCache, type ContainerInspect } from "./ContainerLifecycle.ts";
+import { inspectPath } from "./ContainerRunning.ts";
 import { limitDockerCalls } from "./DockerCallLimit.ts";
 import {
   DockerStatsParser,
@@ -34,6 +39,7 @@ import {
 
 const FIRST_RETRY_MS = seconds(30);
 const LONGEST_RETRY_MS = seconds(300);
+export const DOCKER_NOT_READ_YET = "Docker has not been read yet.";
 /** So many in a row, without one answer between them: Docker is stalled. */
 const TIMEOUTS_OF_A_STALL = 8;
 
@@ -41,11 +47,16 @@ function identityOf(entry: RawRecord): ContainerIdentity {
   return { id: String(entry.Id), name: containerName(entry) };
 }
 
+/** A paused container keeps its processes, and with them its memory. */
+function hasProcesses(entry: RawRecord): boolean {
+  return entry.State === "running" || entry.State === "paused";
+}
+
 /** A fan-out of reads that gives up once Docker has stopped answering. */
-function createRound(deviceId: string, device: DeviceEntry): DockerGet {
+function createRound(device: DeviceEntry): DockerGet {
   let timeoutsInARow = 0;
-  return <T>(requestPath: string, timeoutMs?: number): Promise<T> =>
-    limitDockerCalls(deviceId, async () => {
+  return <T>(requestPath: string, options?: DockerCallOptions): Promise<T> =>
+    limitDockerCalls(device, async () => {
       // Asking for every other container would only add to its load.
       if (timeoutsInARow >= TIMEOUTS_OF_A_STALL) {
         throw new DockerTimeoutError(0);
@@ -54,7 +65,7 @@ function createRound(deviceId: string, device: DeviceEntry): DockerGet {
         const answer = await DockerClient.dockerGetJson<T>(
           device,
           requestPath,
-          timeoutMs,
+          options,
         );
         timeoutsInARow = 0;
         return answer;
@@ -66,25 +77,18 @@ function createRound(deviceId: string, device: DeviceEntry): DockerGet {
 }
 
 export class DeviceCollector {
-  /** When the served list was asked for; 0 before the first. */
-  public listedAt = 0;
-  /** A list asked for before this moment no longer tells the truth. */
-  public expiredAt = 0;
-  public reachable = false;
-  public error: string | null = "Docker has not been read yet.";
   /** After a failure Docker is left alone until then. */
   public retryAt = 0;
   /** When the last round of figures began. */
   public roundAt = 0;
 
   private readonly deviceId: string;
-  private entries: RawRecord[] = [];
+  private readonly listing = new BackgroundReading<RawRecord[]>();
   private failures = 0;
   private hostMemory: number | null = null;
   private readonly readings = new Map<string, Reading>();
   private readonly figures = new FiguresReader();
   private readonly lifecycles = new LifecycleCache();
-  private listing: { startedAt: number; done: Promise<void> } | null = null;
   private round: Promise<boolean> | null = null;
   private inspecting: Promise<void> | null = null;
 
@@ -92,15 +96,53 @@ export class DeviceCollector {
     this.deviceId = deviceId;
   }
 
+  private get entries(): RawRecord[] {
+    return this.listing.value ?? [];
+  }
+
   public get busy(): boolean {
     return this.round !== null;
+  }
+
+  /** When the served list was asked for; 0 before the first. */
+  public get listedAt(): number {
+    return this.listing.readAt;
+  }
+
+  /** The served list is from before the last action. */
+  public get isOutdated(): boolean {
+    return this.listing.isOutdated;
+  }
+
+  /** Neither a list nor a failure yet, at all or since the last action. */
+  public get isUnanswered(): boolean {
+    return this.listing.isUnanswered;
+  }
+
+  /** The last try failed. */
+  public get isAway(): boolean {
+    return this.listing.error !== null;
+  }
+
+  public get reachable(): boolean {
+    return this.listing.readAt > 0 && !this.isAway;
+  }
+
+  public get error(): string | null {
+    if (this.isAway) return describeDockerError(this.listing.error);
+    return this.reachable ? null : DOCKER_NOT_READ_YET;
+  }
+
+  /** It is away, and the next try is not due yet. */
+  public get isBackingOff(): boolean {
+    return Date.now() < this.retryAt;
   }
 
   /** The newest list with the newest figures. */
   public containers(device: DeviceEntry): ContainerStats[] {
     return this.entries.map((entry) => ({
       ...DockerStatsParser.buildStoppedSkeleton(entry, this.deviceId),
-      ...(entry.State === "running"
+      ...(hasProcesses(entry)
         ? (this.readings.get(String(entry.Id)) ?? NOT_READ_YET)
         : null),
       lifecycle: this.lifecycles.peek(entry),
@@ -108,34 +150,29 @@ export class DeviceCollector {
     }));
   }
 
-  // ── The list ──────────────────────────────────────────────
-
-  /**
-   * Take a new list, shared by everyone who asks meanwhile. One asked for
-   * before an action cannot show what the action did, so it is not shared
-   * past it. Never rejects: the outcome is in `reachable` and `error`.
-   */
-  public async list(device: DeviceEntry): Promise<void> {
-    if (this.listing && this.listing.startedAt <= this.expiredAt) {
-      await this.listing.done;
-    }
-    if (!this.listing) {
-      const startedAt = Date.now();
-      const done = this.takeList(device, startedAt).finally(() => {
-        this.listing = null;
-      });
-      this.listing = { startedAt, done };
-    }
-    await this.listing.done;
+  /** The image a listed container runs; null when it is not in the list. */
+  public imageIdOf(name: string): string | null {
+    const entry = this.entries.find((listed) => containerName(listed) === name);
+    return entry?.ImageID ? String(entry.ImageID) : null;
   }
 
-  private async takeList(
-    device: DeviceEntry,
-    startedAt: number,
-  ): Promise<void> {
+  // ── The list ──────────────────────────────────────────────
+
+  /** The containers were changed: the served list is no longer true. */
+  public expire(): void {
+    this.listing.expire();
+    this.retryAt = 0;
+  }
+
+  /** Take a new list. Never rejects: see `reachable` and `error`. */
+  public list(device: DeviceEntry): Promise<void> {
+    return this.listing.refresh(() => this.takeList(device));
+  }
+
+  private async takeList(device: DeviceEntry): Promise<RawRecord[]> {
     try {
       const entries = await limitDockerCalls(
-        this.deviceId,
+        device,
         () =>
           DockerClient.dockerGetJson<RawRecord[]>(
             device,
@@ -143,13 +180,10 @@ export class DeviceCollector {
           ),
         { urgent: true },
       );
-      this.entries = entries;
-      this.listedAt = startedAt;
-      this.reachable = true;
-      this.error = null;
       this.failures = 0;
       this.retryAt = 0;
-      this.afterList(device);
+      this.afterList(device, entries);
+      return entries;
     } catch (error: unknown) {
       const wait = Math.min(
         FIRST_RETRY_MS * 2 ** this.failures,
@@ -157,41 +191,39 @@ export class DeviceCollector {
       );
       this.failures++;
       this.retryAt = Date.now() + wait;
-      this.reachable = false;
-      this.error = describeDockerError(error);
       logger.warn(
         `[DockerStats:${this.deviceId}] Not read (${getErrorMessage(error)}); next try in ${wait / 1000}s`,
       );
+      throw error;
     }
   }
 
-  private afterList(device: DeviceEntry): void {
-    confirmOwnContainer(this.entries.map(identityOf));
-    this.lifecycles.keepOnly(
-      new Set(this.entries.map((entry) => String(entry.Id))),
+  private afterList(device: DeviceEntry, entries: RawRecord[]): void {
+    confirmOwnContainer(entries.map(identityOf));
+    this.lifecycles.keepOnly(new Set(entries.map((entry) => String(entry.Id))));
+    const live = new Set(
+      entries.filter(hasProcesses).map((entry) => String(entry.Id)),
     );
-    const running = new Set(
-      this.entries
-        .filter((entry) => entry.State === "running")
-        .map((entry) => String(entry.Id)),
-    );
-    this.figures.keepOnly(running);
+    this.figures.keepOnly(live);
     for (const id of this.readings.keys()) {
-      if (!running.has(id)) this.readings.delete(id);
+      if (!live.has(id)) this.readings.delete(id);
     }
-    this.inspecting ??= this.inspectChanged(device).finally(() => {
+    this.inspecting ??= this.inspectChanged(device, entries).finally(() => {
       this.inspecting = null;
     });
   }
 
-  private async inspectChanged(device: DeviceEntry): Promise<void> {
-    const get = createRound(this.deviceId, device);
+  private async inspectChanged(
+    device: DeviceEntry,
+    entries: RawRecord[],
+  ): Promise<void> {
+    const get = createRound(device);
     await Promise.all(
-      this.entries
+      entries
         .filter((entry) => this.lifecycles.isDue(entry))
         .map((entry) =>
           this.lifecycles.refresh(entry, () =>
-            get<ContainerInspect>(`/containers/${String(entry.Id)}/json`),
+            get<ContainerInspect>(inspectPath(String(entry.Id))),
           ),
         ),
     );
@@ -200,10 +232,10 @@ export class DeviceCollector {
   // ── The figures ───────────────────────────────────────────
 
   /**
-   * A new list, then the stats of every running container. Resolves with
-   * the containers a history can take, or with null when the list could not
-   * be had. One without figures is left out: its zeros would draw a dip
-   * that never was.
+   * A new list, then the stats of every container with processes. Resolves
+   * with the containers a history can take, or with null when the list
+   * could not be had. Whatever was not measured is left out, a stopped
+   * container too: its zeros would draw a use that nobody read.
    */
   public async collect(
     device: DeviceEntry,
@@ -214,7 +246,9 @@ export class DeviceCollector {
       this.round = null;
     });
     if (!(await this.round)) return null;
-    return this.containers(device).filter(({ statsError }) => !statsError);
+    return this.containers(device).filter(
+      ({ statsAvailable }) => statsAvailable,
+    );
   }
 
   private async takeRound(
@@ -228,11 +262,11 @@ export class DeviceCollector {
     this.hostMemory = hostMemory ?? this.hostMemory;
     if (!this.reachable) return false;
 
-    const get = createRound(this.deviceId, device);
-    const running = this.entries.filter((entry) => entry.State === "running");
+    const get = createRound(device);
+    const live = this.entries.filter(hasProcesses);
     const failed: string[] = [];
     await Promise.all(
-      running.map(async (entry) => {
+      live.map(async (entry) => {
         const reading = await this.figures.read(
           get,
           String(entry.Id),
@@ -244,7 +278,7 @@ export class DeviceCollector {
     );
     if (failed.length > 0) {
       logger.warn(
-        `[DockerStats:${this.deviceId}] No figures for ${failed.length} of ${running.length} running containers: ${failed.slice(0, 5).join(", ")}${failed.length > 5 ? ", …" : ""}`,
+        `[DockerStats:${this.deviceId}] No figures for ${failed.length} of ${live.length} live containers: ${failed.slice(0, 5).join(", ")}${failed.length > 5 ? ", …" : ""}`,
       );
     }
     return true;

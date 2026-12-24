@@ -3,128 +3,38 @@
 // in the module.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-const NAS = "synology";
-const AWAY = "workstation2";
 
-type Answer = (path: string) => unknown;
-
-const docker = vi.hoisted(() => ({
-  answers: {} as Record<string, (path: string) => unknown>,
-  calls: [] as string[],
-  running: { synology: 0, workstation2: 0 },
-  mostAtOnce: 0,
-}));
+const hosts = await vi.hoisted(
+  () => import("../docker/__tests__/FakeDockerHosts.ts"),
+);
+const {
+  AWAY,
+  NAS,
+  countCalls,
+  docker,
+  dockerWith,
+  except,
+  hangs,
+  idOf,
+  isDone,
+  listed,
+  refuses,
+  settle,
+  stats,
+} = hosts;
 const persistSnapshot = vi.hoisted(() => vi.fn(async () => {}));
 
-vi.mock("../../config.ts", () => ({
-  DEVICES: {
-    synology: { name: "Synology NAS", dockerApi: "unix:///docker.sock" },
-    workstation2: { name: "Workstation 2", dockerApi: "tcp://192.0.2.1:2375" },
-    raspi: { name: "Raspberry Pi", dockerApi: null },
-  },
-  PROJECTS: { "portal-service": { dockerProject: "portal-service" } },
-}));
+vi.mock("../../config.ts", () => hosts.config);
+vi.mock("../../wrappers/DockerClient.ts", () => hosts.dockerClientModule);
 vi.mock("../ContainerMetricsService.ts", () => ({
   PERSIST_INTERVAL_MS: 30_000,
   default: { persistSnapshot },
 }));
-vi.mock("../../wrappers/DockerClient.ts", () => {
-  const dockerGetJson = async (
-    device: { dockerApi: string },
-    path: string,
-  ): Promise<unknown> => {
-    const id = device.dockerApi.startsWith("unix")
-      ? "synology"
-      : "workstation2";
-    docker.calls.push(`${id} ${path}`);
-    docker.running[id]++;
-    docker.mostAtOnce = Math.max(docker.mostAtOnce, docker.running[id]);
-    try {
-      for (let turn = 0; turn < 3; turn++) {
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-      return await docker.answers[id](path);
-    } finally {
-      docker.running[id]--;
-    }
-  };
-  return {
-    DockerClient: {
-      dockerGetJson,
-      dockerGet: async (device: { dockerApi: string }, path: string) =>
-        JSON.stringify(await dockerGetJson(device, path)),
-    },
-  };
-});
 
 let service: typeof import("../DockerStatsService.ts").default;
 // The error classes the freshly loaded service knows
 let errors: typeof import("../../wrappers/DockerErrors.ts");
 
-const idOf = (name: string) =>
-  Buffer.from(name).toString("hex").padEnd(64, "0").slice(0, 64);
-const listed = (name: string, State = "running", Status = "Up 2 days") => ({
-  Id: idOf(name),
-  Names: [`/${name}`],
-  Image: `${name}:latest`,
-  State,
-  Status,
-});
-/** The counters of a container that keeps half of one core busy, of eight. */
-const processor = (at: number) => {
-  const sinceBoot = at - Date.UTC(2026, 11, 1);
-  return {
-    cpu_usage: { total_usage: sinceBoot * 0.5e6 },
-    system_cpu_usage: sinceBoot * 8e6,
-    online_cpus: 8,
-  };
-};
-const stats = (received = 1000) => ({
-  read: new Date().toISOString(),
-  cpu_stats: processor(Date.now()),
-  memory_stats: { usage: 1000, limit: 5000, stats: { total_inactive_file: 1 } },
-  networks: { eth0: { rx_bytes: received, tx_bytes: 0 } },
-});
-const inspect = {
-  State: { Running: true, StartedAt: "2026-12-21T16:20:01Z" },
-  HostConfig: { RestartPolicy: { Name: "always" } },
-};
-
-/** A Docker with these containers; `statsOf` answers a stats call. */
-function dockerWith(
-  containers: ReturnType<typeof listed>[],
-  statsOf: (name: string) => unknown = () => stats(),
-): Answer {
-  return (path) => {
-    if (path === "/info") return { NCPU: 8, MemTotal: 8000, OSType: "linux" };
-    if (path.startsWith("/containers/json")) return containers;
-    const id = path.split("/")[2];
-    const entry = containers.find(({ Id }) => Id === id)!;
-    if (!path.includes("/stats?")) return { Id: id, ...inspect };
-    const answer = statsOf(entry.Names[0].slice(1)) as object;
-    if (path.includes("one-shot=true")) return answer;
-    const earlier = Date.now() - 1000;
-    return {
-      ...answer,
-      preread: new Date(earlier).toISOString(),
-      precpu_stats: processor(earlier),
-    };
-  };
-}
-const refuses: Answer = () => {
-  throw Object.assign(new Error("connect ECONNREFUSED 192.0.2.1:2375"), {
-    code: "ECONNREFUSED",
-  });
-};
-const countCalls = (part: string) =>
-  docker.calls.filter((call) => call.includes(part)).length;
-
-/** Let a round and what it starts finish, without moving the clock. */
-const settle = async () => {
-  for (let turn = 0; turn < 200; turn++) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-};
 const tick = async () => {
   service._tick();
   await settle();
@@ -133,9 +43,7 @@ const tick = async () => {
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 11, 23, 21) });
   vi.resetModules();
-  docker.calls = [];
-  docker.mostAtOnce = 0;
-  docker.answers = { [NAS]: dockerWith([]), [AWAY]: refuses };
+  hosts.reset();
   persistSnapshot.mockClear();
   ({ default: service } = await import("../DockerStatsService.ts"));
   errors = await import("../../wrappers/DockerErrors.ts");
@@ -333,6 +241,8 @@ describe("a device that does not answer", () => {
     await tick();
     docker.answers[NAS] = refuses;
     pass(60);
+    await service.getAll(NAS);
+    await settle();
     await expect(service.getAll(NAS)).resolves.toHaveLength(1);
     expect(service.getDeviceReadings(NAS)[0]).toMatchObject({
       reachable: false,
@@ -393,7 +303,7 @@ describe("the collector", () => {
     expect(rounds()).toBe(7);
   });
 
-  it("keeps no history of a container it could not read", async () => {
+  it("keeps no history of a container it has no figures of", async () => {
     docker.answers[NAS] = dockerWith(
       [listed("notes"), listed("slow"), listed("old", "exited", "Exited (0)")],
       (name) => {
@@ -406,11 +316,33 @@ describe("the collector", () => {
         .getHistory(NAS)
         [NAS].map(({ containers }) => Object.keys(containers));
     await tick();
-    expect(kept()).toEqual([["notes", "old"]]);
+    expect(kept()).toEqual([["notes"]]);
     expect(persistSnapshot).toHaveBeenLastCalledWith(NAS, [
       expect.objectContaining({ name: "notes" }),
-      expect.objectContaining({ name: "old" }),
     ]);
+  });
+
+  it("goes on measuring a container that is paused", async () => {
+    service.noteDemand();
+    for (const entry of [
+      listed("notes"),
+      listed("notes", "paused", "Up 2 days (Paused)"),
+      listed("notes"),
+    ]) {
+      docker.answers[NAS] = dockerWith([entry]);
+      await tick();
+      expect(await byName("notes")).toMatchObject({
+        state: entry.State,
+        statsAvailable: true,
+        memory: { used: 999 },
+      });
+      pass(5);
+    }
+    expect(
+      service
+        .getHistory(NAS)
+        [NAS].map(({ containers }) => containers.notes.memoryUsed),
+    ).toEqual([999, 999, 999]);
   });
 });
 
@@ -461,55 +393,169 @@ describe("the machines", () => {
   });
 });
 
-describe("Docker's disk", () => {
-  const walks = () => countCalls(`${NAS} /system/df`);
-  const withDisk = (disk: Answer): Answer => {
-    const rest = dockerWith([]);
-    return (path) => (path === "/system/df" ? disk(path) : rest(path));
+describe("a request while a Docker is slow", () => {
+  const slowList = (rest = dockerWith([listed("notes")])) =>
+    except("/containers/json", hangs, rest);
+
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setTimeout", "clearTimeout"],
+      now: Date.UTC(2026, 11, 23, 21),
+    });
+  });
+
+  /** It is not answered at once, but after two seconds at the latest. */
+  const expectShortWait = async (request: Promise<unknown>) => {
+    expect(await isDone(request)).toBe(false);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await isDone(request)).toBe(true);
   };
 
-  it("walks once in ten minutes, and names the device that failed", async () => {
-    docker.answers[NAS] = withDisk(() => ({}));
-    const { systems, failures } = await service.getAllSystemInfo();
-    expect(systems).toEqual([
-      expect.objectContaining({ deviceId: NAS, deviceName: "Synology NAS" }),
+  it("gets the last list at once, with its age", async () => {
+    docker.answers[NAS] = dockerWith([listed("notes")]);
+    await tick();
+    docker.answers[NAS] = slowList();
+    pass(100);
+    const request = service.getAll();
+    expect(await isDone(request)).toBe(true);
+    expect(await request).toHaveLength(1);
+    expect(countCalls(`${NAS} /containers/json`)).toBe(2);
+    expect(service.getDeviceReadings(NAS)[0]).toMatchObject({
+      reachable: true,
+      sampledAt: "2026-12-23T21:00:00.000Z",
+      stale: true,
+    });
+  });
+
+  it("waits a moment for a device that was never read, and names it", async () => {
+    docker.answers[NAS] = dockerWith([listed("notes")]);
+    docker.answers[AWAY] = slowList();
+    const request = service.getAll();
+    await expectShortWait(request);
+    expect((await request).map(({ device }) => device)).toEqual([NAS]);
+    expect(service.getDeviceReadings(AWAY)[0]).toMatchObject({
+      reachable: false,
+      error: "Docker has not been read yet.",
+      sampledAt: null,
+    });
+  });
+
+  it("waits a moment after an action, then shows the old list as stale", async () => {
+    docker.answers[NAS] = dockerWith([listed("notes")]);
+    await tick();
+    docker.answers[NAS] = slowList();
+    service.expireLists(NAS);
+    const request = service.getAll(NAS);
+    await expectShortWait(request);
+    expect(await request).toHaveLength(1);
+    expect(service.getDeviceReadings(NAS)[0].stale).toBe(true);
+  });
+
+  it("does not take a list from before the action for a new one", async () => {
+    let answer = (_: unknown) => {};
+    const before = new Promise((resolve) => (answer = resolve));
+    docker.answers[NAS] = except(
+      "/containers/json",
+      () => before,
+      dockerWith([listed("notes")]),
+    );
+    const first = service.getAll(NAS);
+    await settle();
+    service.expireLists(NAS);
+    docker.answers[NAS] = dockerWith([listed("notes", "exited")]);
+    answer([listed("notes")]);
+    expect((await first)[0].state).toBe("running");
+    expect((await byName("notes")).state).toBe("exited");
+  });
+
+  it("gets a list taken now where it asks for the newest", async () => {
+    docker.answers[NAS] = dockerWith([]);
+    await tick();
+    docker.answers[NAS] = dockerWith([listed("young")]);
+    await expect(service.getAll(NAS)).resolves.toEqual([]);
+    await expect(service.getAll(NAS, { newest: true })).resolves.toHaveLength(
+      1,
+    );
+  });
+
+  it("gets the machines as last read, though one does not answer", async () => {
+    docker.answers[AWAY] = dockerWith([]);
+    await service.getHosts();
+    docker.answers[AWAY] = hangs;
+    pass(600);
+    const request = service.getHosts();
+    expect(await isDone(request)).toBe(true);
+    expect((await request)[1]).toMatchObject({
+      reachable: true,
+      cores: 8,
+      sampledAt: "2026-12-23T21:00:00.000Z",
+    });
+    expect(await isDone(service.getDeviceSpecs())).toBe(true);
+  });
+
+  it("waits a moment for a machine that was never read", async () => {
+    const { DEVICES } = hosts.config;
+    const workstation = DEVICES[AWAY];
+    delete DEVICES[AWAY];
+    await service.getHosts();
+    DEVICES[AWAY] = workstation;
+    docker.answers[AWAY] = hangs;
+    const request = service.getHosts();
+    await expectShortWait(request);
+    expect(await request).toMatchObject([
+      { deviceId: NAS, reachable: true },
+      { deviceId: AWAY, reachable: false, error: expect.any(String) },
     ]);
-    expect(failures).toEqual(["Workstation 2: Docker refused the connection."]);
+  });
+});
 
-    pass(590);
-    await service.getAllSystemInfo();
-    expect(walks()).toBe(1);
-    pass(20);
-    await service.getSystemInfo(NAS);
-    expect(walks()).toBe(2);
+describe("a device that is given another Docker", () => {
+  const seen = async () => (await service.getAll(AWAY)).map(({ name }) => name);
+
+  it("starts from nothing, and is asked at once", async () => {
+    docker.answers[AWAY] = dockerWith([listed("old-app")]);
+    await tick();
+    docker.answers[AWAY] = refuses;
+    pass(40);
+    await tick();
+    expect(service.getHistory(AWAY)[AWAY]).toHaveLength(1);
+    expect(service.getDeviceReadings(AWAY)[0].reachable).toBe(false);
+
+    hosts.moveWorkstation();
+    docker.answers.replacement = dockerWith([]);
+    expect(service.getDeviceReadings(AWAY)[0]).toMatchObject({
+      sampledAt: null,
+      error: "Docker has not been read yet.",
+    });
+    expect(service.getHistory(AWAY)).toEqual({ [AWAY]: [] });
+    // The old one's back-off is not the new one's
+    await tick();
+    expect(service.getDeviceReadings(AWAY)[0].reachable).toBe(true);
+    await expect(seen()).resolves.toEqual([]);
   });
 
-  it("answers 502 when every device failed, and does not walk at every poll", async () => {
-    docker.answers[NAS] = withDisk(() => {
-      throw new errors.DockerTimeoutError(90_000);
-    });
-    const failure = {
-      statusCode: 502,
-      message: expect.stringContaining(
-        "Synology NAS: Docker did not answer in time.",
-      ),
-    };
-    await expect(service.getAllSystemInfo()).rejects.toMatchObject(failure);
-    pass(5);
-    await expect(service.getAllSystemInfo()).rejects.toMatchObject(failure);
-    await expect(service.getSystemInfo(NAS)).rejects.toMatchObject(failure);
-    expect(walks()).toBe(1);
-
-    docker.answers[NAS] = withDisk(() => ({}));
-    pass(120);
-    await expect(service.getSystemInfo(NAS)).resolves.toMatchObject({
-      deviceId: NAS,
-    });
-  });
-
-  it("answers 404 for a device without a Docker", async () => {
-    await expect(service.getSystemInfo("raspi")).rejects.toMatchObject({
-      statusCode: 404,
-    });
+  it("takes no late answer of the old one", async () => {
+    let answer = (_: unknown) => {};
+    const late = new Promise((resolve) => (answer = resolve));
+    docker.answers[AWAY] = except(
+      "/containers/json",
+      () => late,
+      dockerWith([listed("old-app")]),
+    );
+    await tick();
+    hosts.moveWorkstation();
+    docker.answers.replacement = dockerWith([listed("new-app")]);
+    await tick();
+    answer([listed("old-app")]);
+    await settle();
+    await expect(seen()).resolves.toEqual(["new-app"]);
+    expect(
+      service
+        .getHistory(AWAY)
+        [AWAY].flatMap(({ containers }) => Object.keys(containers)),
+    ).toEqual(["new-app"]);
+    expect(persistSnapshot).not.toHaveBeenCalledWith(AWAY, [
+      expect.objectContaining({ name: "old-app" }),
+    ]);
   });
 });

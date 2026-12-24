@@ -25,8 +25,7 @@ vi.mock("../../services/docker/ContainerActions.ts", () => ({
       : null,
 }));
 
-vi.mock("../../services/docker/ContainerRollback.ts", () => ({
-  rollbackToPreviousImage: vi.fn(),
+vi.mock("../../services/docker/ImageTags.ts", () => ({
   getPreviousImage: vi.fn(async (_device: unknown, image: string) => {
     if (image === "web-client") throw new Error("inspect timed out");
     return {
@@ -79,7 +78,7 @@ describe("GET /services/rollback-status", () => {
     // One failing inspect degrades that project only, never the whole batch.
     expect(body["web-client"]).toEqual({
       available: false,
-      reason: "No previous image found",
+      reason: "The previous image could not be read",
     });
     expect(body["remote-bot"]).toEqual({
       available: false,
