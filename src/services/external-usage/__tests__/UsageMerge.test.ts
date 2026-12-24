@@ -1,13 +1,14 @@
 // ─── Usage merge ────────────────────────────────────────────
-// Google's calls are counted once: from Cloud Monitoring where it could be
-// read, from our own records where it couldn't.
+// Google's calls are counted once: for all that is behind one host, from
+// whichever of Cloud Monitoring and our own records counted more.
 
 import { describe, expect, it } from "vitest";
 import type { CloudProjectAnswer } from "../../GoogleCloudUsageService.ts";
 import {
   googleCoverage,
-  isCountedLocally,
+  isShownFromCloud,
   mergeGoogleUsage,
+  ownRowsFor,
 } from "../UsageMerge.ts";
 import type { ApiUsageSummary } from "../UsageTypes.ts";
 
@@ -40,7 +41,11 @@ const project = (projectId: string, ok: boolean): CloudProjectAnswer => ({
 });
 
 const OWN_GOOGLE = [
-  row("llm:google", "local", { estimatedCost: 60, costKnown: false }),
+  row("llm:google", "local", {
+    estimatedCost: 60,
+    costKnown: true,
+    pricedRequests: 5,
+  }),
   row("maps.googleapis.com", "local"),
   row("pollen.googleapis.com", "local"),
 ];
@@ -76,47 +81,112 @@ describe("mergeGoogleUsage", () => {
     ]);
   });
 
-  it("never counts an API twice, under whichever name Cloud Monitoring reports it", () => {
+  it.each([
+    "geocoding-backend",
+    "directions-backend",
+    "distance-matrix-backend",
+    "places-backend",
+    "timezone-backend",
+  ])("never counts a Maps call twice: %s", (name) => {
     const cloud = {
       services: [
         row("generativelanguage.googleapis.com", "cloud"),
-        row("geocoding-backend.googleapis.com", "cloud"),
+        row(`${name}.googleapis.com`, "cloud"),
       ],
       projects: [project("keys", false), project("own", true)],
     };
     expect(ids(mergeGoogleUsage(cloud, OWN_GOOGLE))).toEqual([
       "cloud generativelanguage.googleapis.com",
-      "cloud geocoding-backend.googleapis.com",
+      `cloud ${name}.googleapis.com`,
       "local pollen.googleapis.com",
     ]);
   });
 
-  it("gives Cloud Monitoring's Gemini row the spend our own records know", () => {
+  it("takes the source that counted more for all that is behind a host", () => {
+    // 90 of the 100 calls went through a project Google wouldn't report
     const cloud = {
       services: [
-        row("generativelanguage.googleapis.com", "cloud", {
-          totalRequests: 900,
+        row("geocoding-backend.googleapis.com", "cloud", { totalRequests: 7 }),
+        row("static-maps-backend.googleapis.com", "cloud", {
+          totalRequests: 3,
         }),
+        row("youtube.googleapis.com", "cloud", { totalRequests: 30 }),
+        row("customsearch.googleapis.com", "cloud", { totalRequests: 25 }),
+      ],
+      projects: [project("keys", false), project("own", true)],
+    };
+    const own = [
+      row("maps.googleapis.com", "local", { totalRequests: 100 }),
+      row("www.googleapis.com", "local", { totalRequests: 40 }),
+    ];
+    expect(ids(mergeGoogleUsage(cloud, own))).toEqual([
+      "cloud youtube.googleapis.com",
+      "cloud customsearch.googleapis.com",
+      "local maps.googleapis.com",
+    ]);
+  });
+
+  it("says of how many of Google's calls the spend is known", () => {
+    const gemini = (totalRequests: number) => ({
+      services: [
+        row("generativelanguage.googleapis.com", "cloud", { totalRequests }),
       ],
       projects: [project("keys", true)],
-    };
-    expect(mergeGoogleUsage(cloud, OWN_GOOGLE)[0]).toMatchObject({
+    });
+    expect(mergeGoogleUsage(gemini(900), OWN_GOOGLE)[0]).toMatchObject({
       serviceIdentifier: "generativelanguage.googleapis.com",
       totalRequests: 900,
       estimatedCost: 60,
       costKnown: false,
+      pricedRequests: 5,
     });
+    expect(mergeGoogleUsage(gemini(5), OWN_GOOGLE)[0]).toMatchObject({
+      source: "cloud",
+      costKnown: true,
+      pricedRequests: 5,
+    });
+    const [unpriced] = mergeGoogleUsage(gemini(900), []);
+    expect(unpriced).toMatchObject({ costKnown: false, pricedRequests: 0 });
+    expect(unpriced.estimatedCost).toBeUndefined();
   });
 });
 
-describe("isCountedLocally", () => {
-  it("chooses the source a card's own chart is read from", () => {
-    const unread = {
-      services: [row("pollen.googleapis.com", "cloud")],
-      projects: [project("keys", false), project("own", true)],
-    };
-    expect(isCountedLocally("maps.googleapis.com", unread)).toBe(true);
-    expect(isCountedLocally("pollen.googleapis.com", unread)).toBe(false);
+describe("a card's own chart", () => {
+  const cloud = {
+    services: [
+      row("pollen.googleapis.com", "cloud"),
+      row("places.googleapis.com", "cloud", { totalRequests: 1 }),
+      row("geocoding-backend.googleapis.com", "cloud", { totalRequests: 1 }),
+    ],
+    projects: [project("own", true)],
+  };
+  const own = [...OWN_GOOGLE, row("places.googleapis.com", "local")];
+
+  it("is read where the card was counted", () => {
+    expect(isShownFromCloud("pollen.googleapis.com", cloud, own)).toBe(true);
+    expect(isShownFromCloud("places.googleapis.com", cloud, own)).toBe(false);
+    expect(isShownFromCloud("maps.googleapis.com", cloud, own)).toBe(false);
+    expect(isShownFromCloud("pollen.googleapis.com", null, own)).toBe(false);
+  });
+
+  it("follows the card's name where the choice has turned since", () => {
+    expect(
+      isShownFromCloud("geocoding-backend.googleapis.com", cloud, own),
+    ).toBe(true);
+  });
+
+  it("has our records of the same calls to fall back on", () => {
+    const named = (name: string) => ids(ownRowsFor(name, own));
+    expect(named("places.googleapis.com")).toEqual([
+      "local places.googleapis.com",
+    ]);
+    expect(named("geocoding-backend.googleapis.com")).toEqual([
+      "local maps.googleapis.com",
+    ]);
+    expect(named("generativelanguage.googleapis.com")).toEqual([
+      "local llm:google",
+    ]);
+    expect(named("airquality.googleapis.com")).toEqual([]);
   });
 });
 
@@ -133,10 +203,14 @@ describe("googleCoverage", () => {
         project: "unread",
         ok: false,
         reason:
-          "Cloud Monitoring can't be reached. Our own records are counted instead",
+          "Cloud Monitoring can't be reached. Google's counts are partial without it, so our own records are shown where they counted more",
       },
       { source, project: "read", ok: true, reason: null },
     ]);
+    const unread = { services: [], projects: [project("unread", false)] };
+    expect(googleCoverage(unread, null, OWN_GOOGLE)[0].reason).toBe(
+      "Cloud Monitoring can't be reached. Our own records are counted instead",
+    );
   });
 
   it("doesn't claim our own records stand in when there are none", () => {

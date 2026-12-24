@@ -247,15 +247,20 @@ export default class ExternalProviderUsageService {
       addToDay(entry.days, rollup._id.day, rollup);
     }
 
-    return [...perProvider].map(([provider, entry]) => ({
-      serviceIdentifier: `${LLM_IDENTIFIER_PREFIX}${provider}`,
-      ...resolveLlmProvider(provider),
-      consumer: "prism-service",
-      source: "local",
-      ...summarizeDays(entry.days, periodStartDay(period)),
-      estimatedCost: entry.estimatedCost > 0 ? entry.estimatedCost : undefined,
-      costKnown: entry.unpriced === 0,
-    }));
+    return [...perProvider].map(([provider, entry]): ApiUsageSummary => {
+      const totals = summarizeDays(entry.days, periodStartDay(period));
+      return {
+        serviceIdentifier: `${LLM_IDENTIFIER_PREFIX}${provider}`,
+        ...resolveLlmProvider(provider),
+        consumer: "prism-service",
+        source: "local",
+        ...totals,
+        estimatedCost:
+          entry.estimatedCost > 0 ? entry.estimatedCost : undefined,
+        costKnown: entry.unpriced === 0,
+        pricedRequests: totals.totalRequests - entry.unpriced,
+      };
+    });
   }
 
   // ── Source 2: tools-service `external-api-usage` buckets ─────────
@@ -355,6 +360,7 @@ export default class ExternalProviderUsageService {
     return {
       serviceIdentifier,
       displayName,
+      source: "local",
       series: toTimeSeries(days, isLlm ? periodStartDay(period) : null),
       period,
       fetchedAt: new Date().toISOString(),

@@ -146,34 +146,47 @@ export function resolveApiMetadata(
 /** The Gemini API, as Cloud Monitoring names it. */
 export const GEMINI_SERVICE = "generativelanguage.googleapis.com";
 
-// Our own records know a call by its host, Cloud Monitoring by the service
-// behind it, and these two hosts stand before several.
-const SERVICES_BEHIND_HOST: Record<string, string[]> = {
-  "maps.googleapis.com": [
-    "geocoding-backend.googleapis.com",
-    "static-maps-backend.googleapis.com",
-    "maps-backend.googleapis.com",
-  ],
-  "www.googleapis.com": [
-    "youtube.googleapis.com",
-    "customsearch.googleapis.com",
-    "calendar-json.googleapis.com",
-  ],
-};
+const MAPS_HOST = "maps.googleapis.com";
+const SHARED_HOST = "www.googleapis.com";
 
-/** Cloud Monitoring's names for what a googleapis host serves. */
-export function servicesBehindHost(host: string): string[] {
-  return SERVICES_BEHIND_HOST[host] ?? [host];
+// APIs called at www.googleapis.com/<api>, though most have a host too
+const SERVICES_AT_SHARED_HOST = new Set(
+  [
+    "analytics",
+    "books",
+    "calendar-json",
+    "civicinfo",
+    "customsearch",
+    "drive",
+    "geolocation",
+    "pagespeedonline",
+    "webfonts",
+    "youtube",
+    "youtubeanalytics",
+  ].map((name) => `${name}.googleapis.com`),
+);
+
+/**
+ * What a Google API has to be counted together with. Our own records know a
+ * call by its host, Cloud Monitoring by the service behind it, and two hosts
+ * stand before many. Every Maps Platform service at maps.googleapis.com is
+ * a "…-backend" to Cloud Monitoring; an API with a host of its own is alone.
+ */
+export function hostGroupOf(serviceIdentifier: string): string {
+  if (serviceIdentifier.endsWith("-backend.googleapis.com")) return MAPS_HOST;
+  return SERVICES_AT_SHARED_HOST.has(serviceIdentifier)
+    ? SHARED_HOST
+    : serviceIdentifier;
 }
 
 const SHARED_HOST_METADATA: Record<string, GoogleCloudApiMetadata> = {
-  "maps.googleapis.com": {
+  [MAPS_HOST]: {
     displayName: "Google Maps APIs",
     category: "Maps & Location",
     consumer: "tools-service",
     documentationUrl: "https://developers.google.com/maps/documentation",
   },
-  "www.googleapis.com": {
+  [SHARED_HOST]: {
     displayName: "YouTube, Search and Calendar APIs",
     category: "Other",
     consumer: "tools-service",

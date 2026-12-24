@@ -3,8 +3,8 @@
 //   • Google Cloud APIs — GCP Cloud Monitoring (GoogleCloudUsageService)
 //   • LLM providers     — prism's `requests` collection
 //   • Data APIs         — tools-service's `external-api-usage` buckets
-// (both via ExternalProviderUsageService). Where Cloud Monitoring can't be
-// read, our own records of Google's APIs stand in for it: see UsageMerge.
+// (both via ExternalProviderUsageService). Our own records know Google's
+// APIs too, and each is shown from one of the two: see UsageMerge.
 
 import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
@@ -14,9 +14,9 @@ import GoogleCloudUsageService, {
 } from "../services/GoogleCloudUsageService.ts";
 import ExternalProviderUsageService from "../services/ExternalProviderUsageService.ts";
 import { isGoogleApiHost } from "../services/external-usage/ProviderCatalog.ts";
+import { getGoogleTimeSeries } from "../services/external-usage/GoogleChart.ts";
 import {
   googleCoverage,
-  isCountedLocally,
   mergeGoogleUsage,
 } from "../services/external-usage/UsageMerge.ts";
 import { CLOUD_MONITORING_SOURCE } from "../services/external-usage/UsageTypes.ts";
@@ -106,27 +106,11 @@ router.get("/", async (req: Request, res: Response) => {
   });
 });
 
-/** The same choice of source as the summary's, so a card opens on its own figures. */
-async function isReportedByCloud(
-  serviceIdentifier: string,
-  period: string,
-): Promise<boolean> {
-  if (
-    !isGoogleApiHost(serviceIdentifier) ||
-    !GoogleCloudUsageService.isValidServiceIdentifier(serviceIdentifier)
-  )
-    return false;
-  const cloud = await GoogleCloudUsageService.getSummary(period).catch(
-    () => null,
-  );
-  return !isCountedLocally(serviceIdentifier, cloud);
-}
-
 // ── GET /timeseries — Per-service daily time-series ───────────
 // Daily request counts broken down by success/error for one external
 // API. The identifier's shape picks the backing source:
-//   *.googleapis.com  → GCP Cloud Monitoring, or tools-service's own
-//                       buckets where the summary counts those instead
+//   *.googleapis.com  → whichever source the summary shows for it, and
+//                       our own records where Cloud Monitoring fails
 //   llm:<provider>    → prism requests collection
 //   anything else     → tools-service usage buckets (hostname)
 //
@@ -155,8 +139,8 @@ router.get("/timeseries", async (req: Request, res: Response) => {
 
   try {
     res.json(
-      (await isReportedByCloud(serviceIdentifier, period))
-        ? await GoogleCloudUsageService.getTimeSeries(serviceIdentifier, period)
+      isGoogleApiHost(serviceIdentifier)
+        ? await getGoogleTimeSeries(serviceIdentifier, period)
         : await ExternalProviderUsageService.getTimeSeries(
             serviceIdentifier,
             period,

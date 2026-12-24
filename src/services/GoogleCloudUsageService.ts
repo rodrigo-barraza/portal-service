@@ -314,10 +314,21 @@ export default class GoogleCloudUsageService {
     serviceIdentifier: string,
     period: string,
   ): Promise<CloudUsageTimeSeriesResponse> {
-    const { timeSeries } =
+    const { timeSeries, projects } =
       await GoogleCloudUsageService.listTimeSeriesAcrossProjects(
         `metric.type = "serviceruntime.googleapis.com/api/request_count" AND resource.labels.service = "${serviceIdentifier}"`,
         period,
+      );
+
+    // A project the summary counted and this query didn't would show as days
+    // without calls. One the summary couldn't read either is missing in both.
+    const { projectIds } = await GoogleCloudUsageService.getSummary(period);
+    const lost = projects.filter(
+      ({ projectId, ok }) => !ok && projectIds.includes(projectId),
+    );
+    if (lost.length > 0 || !projects.some(({ ok }) => ok))
+      throw new Error(
+        `No answer for ${serviceIdentifier} from ${lost.map(({ projectId }) => projectId).join(", ") || "any project"}`,
       );
 
     const days: DailyCounts = new Map();
@@ -327,6 +338,7 @@ export default class GoogleCloudUsageService {
     return {
       serviceIdentifier,
       displayName: resolveApiMetadata(serviceIdentifier).displayName,
+      source: "cloud",
       series: toTimeSeries(days, partialFirstDay(period)),
       period,
       fetchedAt: new Date().toISOString(),

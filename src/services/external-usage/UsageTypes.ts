@@ -32,16 +32,20 @@ export interface ApiUsageSummary {
   /** Summed estimated spend; absent where nothing with a price was used. */
   estimatedCost?: number;
   /**
-   * Only for sources that track spend. False when a call that succeeded has
-   * no known price: `estimatedCost` is then the least it cost.
+   * Only for APIs whose spend is tracked. False when `estimatedCost` leaves
+   * calls out, and is then the least they cost.
    */
   costKnown?: boolean;
+  /** Beside `costKnown`: how many of the calls `estimatedCost` covers. */
+  pricedRequests?: number;
   dailySeries: DailyUsage[];
 }
 
 export interface CloudUsageTimeSeriesResponse {
   serviceIdentifier: string;
   displayName: string;
+  /** Whose count the series is, as in ApiUsageSummary. */
+  source: ApiUsageSummary["source"];
   series: TimeSeriesDataPoint[];
   period: string;
   fetchedAt: string;

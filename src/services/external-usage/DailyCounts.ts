@@ -50,6 +50,26 @@ export function toTimeSeries(
     }));
 }
 
+/** Several APIs' series as one. */
+export function addSeriesUp(
+  all: TimeSeriesDataPoint[][],
+): TimeSeriesDataPoint[] {
+  const days: DailyCounts = new Map();
+  const partialDays = new Set<string>();
+  for (const day of all.flat()) {
+    addToDay(days, day.date, {
+      requests: day.requests,
+      errors: day.errorRequests,
+      unknown: day.unknownRequests,
+    });
+    if (day.partial) partialDays.add(day.date);
+  }
+  return toTimeSeries(days, null).map((day) => ({
+    ...day,
+    partial: partialDays.has(day.date),
+  }));
+}
+
 type UsageTotals = Pick<
   ApiUsageSummary,
   | "totalRequests"

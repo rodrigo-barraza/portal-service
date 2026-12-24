@@ -157,10 +157,12 @@ describe("ExternalProviderUsageService.getSummary", () => {
     expect(byId("llm:google")).toMatchObject({
       estimatedCost: 1.5,
       costKnown: true,
+      pricedRequests: 10,
     });
     expect(byId("llm:anthropic")).toMatchObject({
       estimatedCost: 0.25,
       costKnown: false,
+      pricedRequests: 6,
     });
     expect(byId("api.spotify.com")).not.toHaveProperty("costKnown");
   });
