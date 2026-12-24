@@ -175,6 +175,7 @@ export function initializeRegistry(registry: VaultRegistry) {
       device: item.device || "synology",
       domain: item.domain || null,
       deployTier: item.deployTier ?? 0,
+      watchdog: item.watchdog || null,
       dependsOn: [],
     };
   }
@@ -205,6 +206,12 @@ export function initializeRegistry(registry: VaultRegistry) {
 
 // Health check timeout (ms) — how long to wait before marking a service as down
 export const HEALTH_CHECK_TIMEOUT_MS = 3000;
+// Probes in flight at once, services and infrastructure together. Firing
+// all of them at a starved NAS made each one wait on the others and count
+// that wait as the service's own response time.
+export const HEALTH_CHECK_CONCURRENCY = 8;
+// A forced refresh this soon after the last round gets that round's answer.
+export const HEALTH_REFRESH_COOLDOWN_MS = 15_000;
 
 // ── Google Analytics (GA4 Data API) ───────────────────────────
 export const GOOGLE_ANALYTICS_CREDENTIALS =

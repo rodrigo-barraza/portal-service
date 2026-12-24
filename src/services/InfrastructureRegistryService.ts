@@ -1,33 +1,45 @@
 import { MongoClient } from "mongodb";
-import {
-  getErrorMessage,
-  withTimeout,
-} from "@rodrigo-barraza/utilities-library";
+import { withTimeout } from "@rodrigo-barraza/utilities-library";
 import type { InfrastructureEntry, InfraStatus } from "../types.ts";
 import {
   INFRASTRUCTURE,
   HEALTH_CHECK_TIMEOUT_MS,
+  HEALTH_REFRESH_COOLDOWN_MS,
   MONGO_URI,
 } from "../config.ts";
 import logger from "../utils/logger.ts";
 import { DeviceResolver } from "../utils/DeviceResolver.ts";
 import MinioService from "./MinioService.ts";
+import { refreshContainers } from "./health/ContainerDirectory.ts";
+import {
+  currentSurroundings,
+  infrastructureSubject,
+} from "./health/HealthSurroundings.ts";
+import {
+  judgeHealth,
+  notProbedReason,
+  type HealthSurroundings,
+} from "./health/HealthVerdict.ts";
+import { describeProbeError } from "./health/ProbeError.ts";
+import { runProbe } from "./health/ProbeLimiter.ts";
+import {
+  probeFieldsFor,
+  type ProbeFields,
+  type ProbeRecord,
+} from "./health/ProbeRecord.ts";
 
 type InfraProbe = (
   infra: InfrastructureEntry,
 ) => Promise<Record<string, unknown> | null>;
-type ProbeFields = Pick<
-  InfraStatus,
-  "healthy" | "responseTimeMs" | "metadata" | "error" | "checkedAt"
->;
 
 // Whole-probe deadline. The Mongo probe issues up to three commands and
 // the driver's timeouts cover connection setup, not a stalled server — so
 // every probe is bounded here, keeping the shared round from hanging.
 const PROBE_TIMEOUT_MS = HEALTH_CHECK_TIMEOUT_MS * 2;
 
-const statusCache = new Map<string, InfraStatus>();
+const probes = new Map<string, ProbeRecord>();
 let roundInflight: Promise<InfraStatus[]> | null = null;
+let lastRoundEndedAtMs = 0;
 
 // Persistent health-check client — reconnecting via a fresh MongoClient on
 // every 60s sweep costs a full TCP + auth handshake and spams the server's
@@ -35,11 +47,51 @@ let roundInflight: Promise<InfraStatus[]> | null = null;
 // command failure we discard the client so the next sweep starts clean.
 let healthCheckMongoClient: MongoClient | null = null;
 
+function healthTarget(infra: InfrastructureEntry): string {
+  return `${infra.url.replace(/\/+$/, "")}${infra.healthPath || "/"}`;
+}
+
+/**
+ * Its own probe for a type that has one; any other type is asked over HTTP
+ * when the registry names its health path.
+ */
+function probeOf(infra: InfrastructureEntry): InfraProbe | null {
+  return PROBES[infra.type] ?? (infra.healthPath ? checkHttp : null);
+}
+
+function neverProbedReason(
+  id: string,
+  infra: InfrastructureEntry,
+  surroundings: HealthSurroundings,
+): string | null {
+  return (
+    notProbedReason(infrastructureSubject(id, infra), surroundings) ??
+    (probeOf(infra)
+      ? null
+      : `Nothing here knows how to check infrastructure of type "${infra.type}"`)
+  );
+}
+
 function toStatus(
   id: string,
   infra: InfrastructureEntry,
-  probe: ProbeFields,
+  surroundings: HealthSurroundings,
 ): InfraStatus {
+  const record = probes.get(id);
+  // An answer from an address the registry has since changed says nothing
+  // about the new one.
+  const probe = record?.target === healthTarget(infra) ? record : null;
+  const verdict = judgeHealth(
+    infrastructureSubject(id, infra),
+    probe?.fields ?? null,
+    surroundings,
+  );
+  const neverProbed = neverProbedReason(id, infra, surroundings);
+  if (neverProbed) {
+    verdict.status = "unmonitored";
+    verdict.statusReason = neverProbed;
+  }
+
   return {
     id,
     name: infra.name,
@@ -54,7 +106,8 @@ function toStatus(
     dependsOn: infra.dependsOn || [],
     deployTier: infra.deployTier ?? 0,
     isInfrastructure: true,
-    ...probe,
+    ...verdict,
+    ...probeFieldsFor(verdict, probe?.fields ?? null),
   };
 }
 
@@ -121,10 +174,7 @@ async function checkMinio(): Promise<Record<string, unknown>> {
 async function checkHttp(
   infra: InfrastructureEntry,
 ): Promise<Record<string, unknown>> {
-  if (!infra.url) throw new Error("No URL configured");
-
-  const url = `${infra.url.replace(/\/+$/, "")}${infra.healthPath || "/"}`;
-  const response = await fetch(url, {
+  const response = await fetch(healthTarget(infra), {
     signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -144,17 +194,11 @@ const PROBES: Record<string, InfraProbe> = {
 };
 
 export default class InfrastructureRegistryService {
+  /** Every entry's status, judged now from the latest probes and container list. */
   public static list(): InfraStatus[] {
-    return Object.entries(INFRASTRUCTURE).map(
-      ([id, infra]) =>
-        statusCache.get(id) ??
-        toStatus(id, infra, {
-          healthy: false,
-          responseTimeMs: null,
-          metadata: null,
-          error: "Not yet checked",
-          checkedAt: null,
-        }),
+    const surroundings = currentSurroundings();
+    return Object.entries(INFRASTRUCTURE).map(([id, infra]) =>
+      toStatus(id, infra, surroundings),
     );
   }
 
@@ -162,75 +206,73 @@ export default class InfrastructureRegistryService {
   public static checkAll(): Promise<InfraStatus[]> {
     roundInflight ??= InfrastructureRegistryService._runRound().finally(() => {
       roundInflight = null;
+      lastRoundEndedAtMs = Date.now();
     });
     return roundInflight;
   }
 
-  private static async _runRound(): Promise<InfraStatus[]> {
-    const entries = Object.entries(INFRASTRUCTURE);
-    const results = await Promise.all(
-      entries.map(([id, infra]) =>
-        InfrastructureRegistryService._checkInfra(id, infra),
-      ),
-    );
-
-    const liveIds = new Set(entries.map(([id]) => id));
-    for (const id of statusCache.keys()) {
-      if (!liveIds.has(id)) statusCache.delete(id);
-    }
-    for (const status of results) {
-      statusCache.set(status.id, status);
-    }
-    return results;
+  /** A round on a caller's request, under ServiceRegistryService.refresh's rules. */
+  public static async refresh(): Promise<InfraStatus[]> {
+    if (
+      !roundInflight &&
+      Date.now() - lastRoundEndedAtMs < HEALTH_REFRESH_COOLDOWN_MS
+    )
+      return InfrastructureRegistryService.list();
+    return InfrastructureRegistryService.checkAll();
   }
 
-  public static async _checkInfra(
-    id: string,
-    infra: InfrastructureEntry,
-  ): Promise<InfraStatus> {
-    const probe = PROBES[infra.type];
+  private static async _runRound(): Promise<InfraStatus[]> {
+    const surroundings = currentSurroundings();
+    const probed = Object.entries(INFRASTRUCTURE).filter(
+      ([id, infra]) => neverProbedReason(id, infra, surroundings) === null,
+    );
 
-    // No probe for this type: say so. Reporting it healthy would hide a
-    // dead store; checkedAt stays null so the UI and the watchdog treat it
-    // as unknown (never paged), not as down.
-    if (!probe) {
-      return toStatus(id, infra, {
-        healthy: false,
-        responseTimeMs: null,
-        metadata: null,
-        error: `Unchecked — no health probe for infrastructure type "${infra.type}"`,
-        checkedAt: null,
-      });
-    }
+    const [records] = await Promise.all([
+      Promise.all(
+        probed.map(async ([id, infra]): Promise<[string, ProbeRecord]> => [
+          id,
+          {
+            target: healthTarget(infra),
+            fields: await InfrastructureRegistryService._checkInfra(infra),
+          },
+        ]),
+      ),
+      refreshContainers(),
+    ]);
 
-    const start = Date.now();
-    try {
-      const metadata = await withTimeout(
-        probe(infra),
-        PROBE_TIMEOUT_MS,
-        "Timeout",
-      );
-      return toStatus(id, infra, {
-        healthy: true,
-        responseTimeMs: Date.now() - start,
-        metadata,
-        error: null,
-        checkedAt: new Date().toISOString(),
-      });
-    } catch (error: unknown) {
-      const isTimeout =
-        error instanceof Error &&
-        (error.name === "AbortError" || error.name === "TimeoutError");
-      const message = isTimeout ? "Timeout" : getErrorMessage(error);
-      logger.warn(`[InfraRegistry] ${infra.name} unreachable: ${message}`);
-      return toStatus(id, infra, {
-        healthy: false,
-        responseTimeMs: Date.now() - start,
-        metadata: null,
-        error: message,
-        checkedAt: new Date().toISOString(),
-      });
-    }
+    probes.clear();
+    for (const [id, record] of records) probes.set(id, record);
+    return InfrastructureRegistryService.list();
+  }
+
+  public static _checkInfra(infra: InfrastructureEntry): Promise<ProbeFields> {
+    return runProbe(async () => {
+      const start = Date.now();
+      try {
+        const metadata = await withTimeout(
+          (probeOf(infra) ?? checkHttp)(infra),
+          PROBE_TIMEOUT_MS,
+          "Timeout",
+        );
+        return {
+          healthy: true,
+          responseTimeMs: Date.now() - start,
+          metadata,
+          error: null,
+          checkedAt: new Date().toISOString(),
+        };
+      } catch (error: unknown) {
+        const message = describeProbeError(error);
+        logger.warn(`[InfraRegistry] ${infra.name} unreachable: ${message}`);
+        return {
+          healthy: false,
+          responseTimeMs: null,
+          metadata: null,
+          error: message,
+          checkedAt: new Date().toISOString(),
+        };
+      }
+    });
   }
 
   /** Close the dedicated health-check connection (shutdown, or after a failed probe). */
@@ -238,5 +280,12 @@ export default class InfrastructureRegistryService {
     const client = healthCheckMongoClient;
     healthCheckMongoClient = null;
     await client?.close().catch(() => {});
+  }
+
+  /** Test hook — forgets every probe and round. */
+  public static _resetForTests(): void {
+    probes.clear();
+    roundInflight = null;
+    lastRoundEndedAtMs = 0;
   }
 }
