@@ -92,7 +92,7 @@ async function settleRestart(
   const now = await ensureRunning(device, container.id);
   if (!now) {
     throw new HttpError(
-      `${reason} The container does not run now, and could not be started.`,
+      `${reason} The container has not been seen running since: look at it, and start it by hand.`,
       502,
     );
   }

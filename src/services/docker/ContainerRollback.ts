@@ -12,14 +12,17 @@ import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
 import type { DeviceEntry } from "../../types.ts";
 import { DockerClient } from "../../wrappers/DockerClient.ts";
-import {
-  DockerStatusError,
-  describeDockerError,
-} from "../../wrappers/DockerErrors.ts";
+import { describeDockerError } from "../../wrappers/DockerErrors.ts";
 import logger from "../../utils/logger.ts";
 import type { Hold } from "./ContainerGuard.ts";
 import type { ContainerInspect } from "./ContainerLifecycle.ts";
-import { ensureRunning, inspectContainer } from "./ContainerRunning.ts";
+import {
+  ensureRunning,
+  inspectContainer,
+  isKnownToRest,
+  lookAt,
+  type Sighting,
+} from "./ContainerRunning.ts";
 import { expectStatus, post } from "./DockerCommands.ts";
 import {
   inspectImage,
@@ -50,6 +53,7 @@ interface RollbackPlan extends TagSwap {
   /** Names nobody else uses, for the two containers in between. */
   newName: string;
   oldName: string;
+  timing: RollbackTiming;
 }
 
 // ── Steps ───────────────────────────────────────────────────
@@ -59,6 +63,7 @@ async function planRollback(
   device: DeviceEntry,
   imageName: string,
   container: ContainerIdentity,
+  timing: RollbackTiming,
 ): Promise<RollbackPlan> {
   const previous = await inspectImage(device, `${imageName}:previous`);
   if (!previous) {
@@ -109,12 +114,13 @@ async function planRollback(
     }),
     newName: `${container.name}-rollback-new-${suffix}`,
     oldName: `${container.name}-rollback-old-${suffix}`,
+    timing,
   };
 }
 
 /** Remove a container by the id Docker gave it, never by a name. */
 async function removeContainer(
-  device: DeviceEntry,
+  { device, timing }: RollbackPlan,
   containerId: string,
 ): Promise<boolean> {
   try {
@@ -127,9 +133,10 @@ async function removeContainer(
     return true;
   } catch (error: unknown) {
     logger.error(
-      `[Rollback] ${containerId.slice(0, 12)} was not removed: ${getErrorMessage(error)}`,
+      `[Rollback] ${containerId.slice(0, 12)}: ${getErrorMessage(error)}`,
     );
-    return false;
+    // Only the answer may have been lost.
+    return (await lookAt(device, containerId, timing.pollMs)) === "gone";
   }
 }
 
@@ -143,22 +150,14 @@ function leftBehind(name: string): string {
  * container was made. The name holds this rollback's own random part, so
  * what answers to it is ours. Resolves with what is left of it to say.
  */
-async function removeOrphan({
-  device,
-  newName,
-}: RollbackPlan): Promise<string> {
-  try {
-    const orphan = await inspectContainer(device, newName);
-    if (orphan.Name !== `/${newName}`) return "";
-    return (await removeContainer(device, orphan.Id))
-      ? ""
-      : leftBehind(newName);
-  } catch (error: unknown) {
-    const isGone = error instanceof DockerStatusError;
-    return isGone && error.statusCode === 404
-      ? ""
-      : ` A container called ${newName} may have been left behind.`;
+async function removeOrphan(plan: RollbackPlan): Promise<string> {
+  const { device, newName, timing } = plan;
+  const orphan = await lookAt(device, newName, timing.pollMs);
+  if (orphan === "unknown") {
+    return ` A container called ${newName} may have been left behind.`;
   }
+  if (orphan === "gone" || orphan.Name !== `/${newName}`) return "";
+  return (await removeContainer(plan, orphan.Id)) ? "" : leftBehind(newName);
 }
 
 /** Create the replacement beside the original, stopped, and return its id. */
@@ -202,7 +201,7 @@ async function createReplacement(
       );
     }
   } catch (error: unknown) {
-    const isRemoved = await removeContainer(device, replacementId);
+    const isRemoved = await removeContainer(plan, replacementId);
     const left = isRemoved ? "" : leftBehind(newName);
     throw new HttpError(`${getErrorMessage(error)}${left}`, 502);
   }
@@ -236,9 +235,8 @@ async function stop(device: DeviceEntry, containerId: string): Promise<void> {
 async function switchOver(
   plan: RollbackPlan,
   replacementId: string,
-  timing: RollbackTiming,
 ): Promise<void> {
-  const { device, container } = plan;
+  const { device, container, timing } = plan;
   if (plan.wasRunning) await stop(device, container.id);
   await rename(device, container.id, plan.oldName);
   await rename(device, replacementId, container.name);
@@ -256,84 +254,93 @@ async function switchOver(
 
 // ── The way back ────────────────────────────────────────────
 
-/** A container as it is now; null when it is gone or cannot be read. */
-function lookUp(
-  device: DeviceEntry,
-  reference: string,
-): Promise<ContainerInspect | null> {
-  return inspectContainer(device, reference).catch(() => null);
-}
-
 /** One step on the way back: a failure is logged, and the next step follows. */
-async function attempt(step: Promise<void>): Promise<void> {
-  await step.catch((error: unknown) => {
+async function attempt(step: Promise<void>): Promise<boolean> {
+  try {
+    await step;
+    return true;
+  } catch (error: unknown) {
     logger.error(`[Rollback] ${getErrorMessage(error)}`);
-  });
+    return false;
+  }
 }
 
-/** Give a container a name, unless it has it: an answer may have been lost. */
+/** Give a container a name, unless it has it; false when that is not certain. */
 async function giveName(
-  device: DeviceEntry,
+  { device, timing }: RollbackPlan,
   containerId: string,
   name: string,
-): Promise<void> {
-  if ((await lookUp(device, containerId))?.Name === `/${name}`) return;
-  await attempt(rename(device, containerId, name));
+): Promise<boolean> {
+  const seen = await lookAt(device, containerId, timing.pollMs);
+  if (typeof seen === "object" && seen.Name === `/${name}`) return true;
+  return attempt(rename(device, containerId, name));
 }
 
 /**
  * Clear the failed replacement out of the original's way: removed, or
- * where Docker refuses that, stopped and under its own name. Null once it
- * is gone, else what is known of it.
+ * where Docker refuses that, stopped and under its own name. Resolves with
+ * what is seen of it then.
  */
 async function clearReplacement(
-  { device, newName }: RollbackPlan,
+  plan: RollbackPlan,
   replacementId: string,
-): Promise<{ name: string; runs: boolean } | null> {
-  if (await removeContainer(device, replacementId)) return null;
+): Promise<{ name: string; seen: Sighting }> {
+  const { device, newName, timing } = plan;
+  if (await removeContainer(plan, replacementId)) {
+    return { name: newName, seen: "gone" };
+  }
   await attempt(stop(device, replacementId));
-  await giveName(device, replacementId, newName);
-  if (await removeContainer(device, replacementId)) return null;
-  const left = await lookUp(device, replacementId);
-  return {
-    name: left?.Name?.replace(/^\//, "") ?? newName,
-    runs: left?.State?.Running === true,
-  };
+  await giveName(plan, replacementId, newName);
+  if (await removeContainer(plan, replacementId)) {
+    return { name: newName, seen: "gone" };
+  }
+  const seen = await lookAt(device, replacementId, timing.pollMs);
+  const name = typeof seen === "object" ? seen.Name : null;
+  return { name: name?.replace(/^\//, "") ?? newName, seen };
 }
 
 /**
  * Undo a switch that failed at any step. Resolves with a sentence on what
- * stands now, since that is what the person who asked has to know.
+ * stands now, since that is what the person who asked has to know. Two of
+ * one service would fight over its port and its files, so the original is
+ * only started once nothing else can be running in its place.
  */
 async function putBack(
   plan: RollbackPlan,
   replacementId: string,
-  timing: RollbackTiming,
 ): Promise<string> {
-  const { device, container, wasRunning } = plan;
-  const leftover = await clearReplacement(plan, replacementId);
-  await giveName(device, container.id, container.name);
-
-  const holder = await lookUp(device, container.name);
-  const isForeign =
-    holder && holder.Id !== container.id && holder.Id !== replacementId;
-  if (isForeign) {
-    return `Another container has taken the name ${container.name} meanwhile, so the original was left stopped as ${plan.oldName}.`;
+  const { device, container, oldName, timing } = plan;
+  const left = await clearReplacement(plan, replacementId);
+  const holder = (await giveName(plan, container.id, container.name))
+    ? { Id: container.id }
+    : await lookAt(device, container.name, timing.pollMs);
+  const holderId = typeof holder === "object" ? holder.Id : null;
+  if (holderId && ![container.id, replacementId].includes(holderId)) {
+    return `Another container has taken the name ${container.name} meanwhile, so the original was left stopped as ${oldName}.`;
   }
-  const name = holder?.Id === container.id ? container.name : plan.oldName;
-  if (leftover?.runs && wasRunning) {
-    // Two of one service would fight over its port and its files.
-    return `The failed replacement still runs and could not be stopped, so the original was left stopped as ${name}. Remove ${leftover.name}, then start ${name}.`;
+  const name = holderId === container.id ? container.name : oldName;
+
+  if (plan.wasRunning && !isKnownToRest(left.seen)) {
+    const reason =
+      left.seen === "unknown"
+        ? "Docker does not tell whether the failed replacement still runs"
+        : "The failed replacement still runs and could not be stopped";
+    return `${reason}, so the original was not started again. Remove ${left.name}, then start ${name}.`;
+  }
+  if (plan.wasRunning && holder === "unknown") {
+    return `Docker does not tell what is called ${container.name} now, so the original was not started again. Look for ${container.name} and ${oldName}, then start the original.`;
   }
 
   const notes = [
     name === container.name ? "" : ` It is now called ${name}.`,
-    leftover ? leftBehind(leftover.name) : "",
+    left.seen === "gone" ? "" : leftBehind(left.name),
   ].join("");
-  if (!wasRunning) return `The original is back, stopped as it was.${notes}`;
+  if (!plan.wasRunning) {
+    return `The original is back, stopped as it was.${notes}`;
+  }
   return (await ensureRunning(device, container.id, 2 * timing.pollMs))
     ? `The original is back and running.${notes}`
-    : `The original could NOT be started again. Start ${name} by hand.${notes}`;
+    : `The original has NOT been seen running since. Look at ${name}, and start it by hand.${notes}`;
 }
 
 /**
@@ -347,7 +354,7 @@ export async function rollbackToPreviousImage(
   container: ContainerIdentity,
   { hold, timing = DEFAULT_TIMING }: { hold: Hold; timing?: RollbackTiming },
 ): Promise<string> {
-  const plan = await planRollback(device, imageName, container);
+  const plan = await planRollback(device, imageName, container, timing);
   hold(plan.newName);
   hold(plan.oldName);
 
@@ -356,16 +363,16 @@ export async function rollbackToPreviousImage(
     await swapTags(plan);
     logger.info(`[Rollback] ${container.name} → ${plan.previousImageId}`);
     replacementId = await createReplacement(plan, hold);
-    await switchOver(plan, replacementId, timing);
+    await switchOver(plan, replacementId);
   } catch (error: unknown) {
     const tags = await restoreTags(plan);
     const outcome = replacementId
-      ? await putBack(plan, replacementId, timing)
+      ? await putBack(plan, replacementId)
       : "The container was not touched.";
     throw new HttpError(`${getErrorMessage(error)} ${outcome}${tags}`, 502);
   }
 
-  const removed = await removeContainer(device, container.id);
+  const removed = await removeContainer(plan, container.id);
   const done = plan.wasRunning
     ? "Rolled back to previous image and recreated container"
     : "Rolled back to previous image; the container stays stopped, as it was";

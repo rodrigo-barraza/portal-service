@@ -213,7 +213,7 @@ describe("runContainerAction", () => {
       };
       await expect(restart()).rejects.toMatchObject({
         statusCode: 502,
-        message: expect.stringMatching(/does not run now/),
+        message: expect.stringMatching(/has not been seen running since/),
       });
     });
   });

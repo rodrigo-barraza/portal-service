@@ -367,9 +367,86 @@ describe("a rollback that fails", () => {
       }
     };
     await expect(rollback()).rejects.toThrow(
-      /still runs and could not be stopped, so the original was left stopped as notes-service\./,
+      /still runs and could not be stopped, so the original was not started again\. Remove notes-service-rollback-new-\w+, then start notes-service\./,
     );
     expect(original).toMatchObject({ name: NAME, running: false });
+  });
+
+  describe("and cannot remove or stop a replacement that runs", () => {
+    /** Docker's answers to a look at the replacement once it refused to go. */
+    const looksAfterwards = (answer: () => void) => {
+      engine.images.get("sha-old")!.onStart = (container) => {
+        container.health = "unhealthy";
+      };
+      let refused = false;
+      engine.before = (call) => {
+        if (isOfReplacement(call, /^DELETE .containers|\/stop$/)) {
+          engine.failures[call] = "status";
+          refused = true;
+        } else if (
+          refused &&
+          call === `GET /containers/${replacement().id}/json`
+        ) {
+          delete engine.failures[call];
+          answer();
+        }
+      };
+    };
+    const missLook = () => {
+      const call = `GET /containers/${replacement().id}/json`;
+      engine.failures[call] = "timeout";
+    };
+
+    it("does not start the original while nobody can tell whether it runs", async () => {
+      looksAfterwards(missLook);
+      await expect(rollback()).rejects.toThrow(
+        /Docker does not tell whether the failed replacement still runs, so the original was not started again\. Remove notes-service-rollback-new-\w+, then start notes-service\./,
+      );
+      expect(original).toMatchObject({ name: NAME, running: false, starts: 1 });
+      expect(replacement().running).toBe(true);
+    });
+
+    it("looks again, and starts the original once it is seen stopped", async () => {
+      let looks = 0;
+      looksAfterwards(() => {
+        // Every first and second look goes missing.
+        if (++looks % 3 !== 0) missLook();
+        else replacement().running = false;
+      });
+      await expect(rollback()).rejects.toThrow(
+        /back and running\. The failed replacement could not be removed/,
+      );
+      expect(original).toMatchObject({ name: NAME, running: true, starts: 2 });
+    });
+  });
+
+  it("takes a removal whose answer was lost for what it was", async () => {
+    engine.images.get("sha-old")!.onStart = (container) => {
+      container.running = false;
+    };
+    engine.before = (call) => {
+      if (isOfReplacement(call, /^DELETE .containers/)) {
+        engine.failures[call] = "timeout-after";
+      }
+    };
+    await expect(rollback()).rejects.toThrow(/back and running\.$/);
+    expectOriginalBack();
+  });
+
+  it("does not start the original while nobody can tell what has its name", async () => {
+    engine.images.get("sha-old")!.onStart = (container) => {
+      container.running = false;
+    };
+    engine.before = (call) => {
+      if (isOfReplacement(call, /^DELETE .containers/)) {
+        engine.failures[`POST /containers/${original.id}/rename`] = "status";
+        engine.failures[`GET /containers/${NAME}/json`] = "timeout";
+      }
+    };
+    await expect(rollback()).rejects.toThrow(
+      /Docker does not tell what is called notes-service now, so the original was not started again\./,
+    );
+    expect(original.running).toBe(false);
   });
 
   it("starts the original again after a stop whose answer was lost", async () => {
@@ -403,7 +480,7 @@ describe("a rollback that fails", () => {
     };
     engine.failures[`POST /containers/${original.id}/start`] = "status";
     await expect(rollback()).rejects.toThrow(
-      /could NOT be started again\. Start notes-service by hand/,
+      /has NOT been seen running since\. Look at notes-service, and start it by hand\./,
     );
   });
 });

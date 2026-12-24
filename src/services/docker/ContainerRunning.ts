@@ -13,9 +13,11 @@ import {
   DockerClient,
   type DockerCallOptions,
 } from "../../wrappers/DockerClient.ts";
+import { DockerStatusError } from "../../wrappers/DockerErrors.ts";
 import type { ContainerInspect } from "./ContainerLifecycle.ts";
 
 const START_ATTEMPTS = 4;
+const LOOKS = 3;
 
 export function inspectPath(reference: string): string {
   return `/containers/${encodeURIComponent(reference)}/json`;
@@ -33,7 +35,39 @@ export function inspectContainer(
   );
 }
 
-/** Start a container until it is seen running, as it then is; null when it never was. */
+/** A container as it was seen, or why there is nothing to see. */
+export type Sighting = ContainerInspect | "gone" | "unknown";
+
+/** Certain not to run; of one that cannot be read, nothing is certain. */
+export function isKnownToRest(seen: Sighting): boolean {
+  if (seen === "gone") return true;
+  if (seen === "unknown") return false;
+  return seen.State?.Running === false && !seen.State.Restarting;
+}
+
+/**
+ * A container as it is now. Docker may miss a call while it is busy, so it
+ * is asked a few times before the answer is that nobody can tell.
+ */
+export async function lookAt(
+  device: DeviceEntry,
+  reference: string,
+  pauseMs: number,
+): Promise<Sighting> {
+  for (let look = 1; ; look++) {
+    try {
+      return await inspectContainer(device, reference);
+    } catch (error: unknown) {
+      if (error instanceof DockerStatusError && error.statusCode === 404) {
+        return "gone";
+      }
+      if (look === LOOKS) return "unknown";
+      await delay(pauseMs);
+    }
+  }
+}
+
+/** Start a container until it is seen running, as it then is; null when it never was seen so. */
 export async function ensureRunning(
   device: DeviceEntry,
   containerId: string,
