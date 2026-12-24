@@ -3,6 +3,7 @@
 // portal serves. Pure: the previous sample is handed in.
 
 import type { ContainerStats, NetworkInterfaceStats } from "../../types.ts";
+import { percentOf } from "../../utils/percent.ts";
 
 export type RawRecord = Record<string, unknown>;
 
@@ -66,10 +67,6 @@ function firstNumber(source: RawRecord, ...keys: string[]): number | null {
   return null;
 }
 
-function roundPercent(value: number): number {
-  return Math.round(value * 100) / 100;
-}
-
 export function containerName(entry: RawRecord): string {
   const names = entry.Names as string[] | undefined;
   return (names?.[0] || "unknown").replace(/^\//, "");
@@ -106,7 +103,7 @@ function parseMemory(memory: RawRecord, hostMemory: number | null) {
   return {
     used,
     limit,
-    percent: limit > 0 ? roundPercent((used / limit) * 100) : 0,
+    percent: percentOf(used, limit),
     limited: hostMemory !== null && limit > 0 && limit < hostMemory,
   };
 }
@@ -212,10 +209,11 @@ function parseCpu(
   const perCore = record(cpuStats.cpu_usage).percpu_usage as
     number[] | undefined;
   const cores = numberOf(cpuStats.online_cpus) || perCore?.length || 1;
-  const share =
-    (sample.cpuTotal - previous.cpuTotal) /
-    (sample.systemTotal - previous.systemTotal);
-  return { percent: roundPercent(share * cores * 100), cores };
+  const busy = (sample.cpuTotal - previous.cpuTotal) * cores;
+  return {
+    percent: percentOf(busy, sample.systemTotal - previous.systemTotal),
+    cores,
+  };
 }
 
 /** What two samples are compared by: processor time and the clock. */

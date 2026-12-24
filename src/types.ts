@@ -54,7 +54,11 @@ export interface ContainerStats {
     throttledPeriods: number;
     throttledTimeNs: number;
   };
-  /** `limited`: the limit is the container's own, below the host's RAM. */
+  /**
+   * `used` as `docker stats` counts it: without the file cache that is not
+   * in active use. `limited`: the limit is the container's own, below the
+   * host's RAM.
+   */
   memory: { used: number; limit: number; percent: number; limited: boolean };
   memoryDetail: {
     rss: number;

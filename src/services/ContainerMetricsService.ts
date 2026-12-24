@@ -1,4 +1,4 @@
-import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
+import { getErrorMessage, roundTo } from "@rodrigo-barraza/utilities-library";
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import MongoWrapper from "../wrappers/MongoWrapper.ts";
 import { MONGO_DB_NAME } from "../config.ts";
@@ -237,10 +237,6 @@ function bucketPipeline(
   ];
 }
 
-function roundPercent(value: number): number {
-  return Math.round(value * 100) / 100;
-}
-
 function toSeries(
   buckets: BucketDocument[],
 ): MetricsHistoryResult["containers"] {
@@ -254,8 +250,8 @@ function toSeries(
     };
     containers[key].points.push({
       t: last.t,
-      cpu: roundPercent(cpu),
-      cpuMax: roundPercent(cpuMax),
+      cpu: roundTo(cpu),
+      cpuMax: roundTo(cpuMax),
       mem: Math.round(mem),
       memMax,
       memLimit: last.memLimit,

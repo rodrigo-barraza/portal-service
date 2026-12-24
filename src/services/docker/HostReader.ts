@@ -6,6 +6,7 @@
 
 import { readFile, statfs } from "node:fs/promises";
 import type { CapacityReading, HostFigures, SwapReading } from "../../types.ts";
+import { percentOf } from "../../utils/percent.ts";
 
 const KIBIBYTE = 1024;
 /** Closer samples share one reading: a tiny interval gives a jumpy share. */
@@ -15,10 +16,6 @@ export interface CpuTimes {
   cores: number;
   busy: number;
   total: number;
-}
-
-function percentOf(part: number, whole: number): number {
-  return whole > 0 ? Math.round((part / whole) * 10_000) / 100 : 0;
 }
 
 /** used = total - MemAvailable: what programs cannot get, not what is merely cached. */
@@ -127,6 +124,11 @@ export class HostReader {
 
   public constructor(procPath: string = "/proc") {
     this.procPath = procPath;
+  }
+
+  /** The last sample, however old; null before the first. */
+  public get last(): HostFigures | null {
+    return this.latest?.figures ?? null;
   }
 
   /** The last sample while it is younger than `maximumAgeMs`, else a new one. */
