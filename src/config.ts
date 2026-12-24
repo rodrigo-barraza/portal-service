@@ -249,3 +249,9 @@ export const WATCHDOG_PUSH_GRACE_MS = 4 * 60_000;
 export const WATCHDOG_CONFIRM_DOWN_MS = 90_000;
 // Minimum gap between down alerts for one target — flapping can't spam.
 export const WATCHDOG_ALERT_COOLDOWN_MS = 10 * 60_000;
+// More than half of a device's targets failing within this span is one
+// outage of the device, told in one message.
+export const WATCHDOG_DEVICE_OUTAGE_WINDOW_MS = 10 * 60_000;
+// Most of a device must hold this long before it is called back with some
+// of it still down; with nothing left down it is called back at once.
+export const WATCHDOG_DEVICE_CALM_MS = 5 * 60_000;

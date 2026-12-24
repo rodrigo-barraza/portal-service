@@ -75,6 +75,7 @@ router.get("/", (_req: Request, res: Response) => {
     name: state.name,
     kind: state.kind,
     mode: state.mode,
+    device: state.device?.name ?? null,
     status: state.status,
     lastHeartbeatAt:
       state.lastHeartbeatAtMs !== null
@@ -87,7 +88,12 @@ router.get("/", (_req: Request, res: Response) => {
     alerted: state.alertedDown,
     lastReason: state.lastReason,
   }));
-  res.json({ states });
+  const deviceOutages = WatchdogService.getOpenOutages().map((outage) => ({
+    id: outage.id,
+    name: outage.name,
+    downSince: new Date(outage.sinceMs).toISOString(),
+  }));
+  res.json({ states, deviceOutages });
 });
 
 export default router;

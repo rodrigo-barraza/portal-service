@@ -35,6 +35,7 @@ import ScreenshotService from "./services/ScreenshotService.ts";
 import GoogleAnalyticsService from "./services/GoogleAnalyticsService.ts";
 import GoogleCloudUsageService from "./services/GoogleCloudUsageService.ts";
 import { reloadRegistry } from "./services/RegistryRefreshService.ts";
+import type { HealthVerdict } from "./types.ts";
 
 // Routes
 import healthRouter from "./routes/HealthRoutes.ts";
@@ -187,6 +188,13 @@ function checkRegistryHealth(): Promise<unknown> {
   });
 }
 
+/** "47/48", counting only what can be checked at all. */
+function healthyShare(statuses: HealthVerdict[]): string {
+  const monitored = statuses.filter(({ status }) => status !== "unmonitored");
+  const healthy = monitored.filter(({ status }) => status === "healthy");
+  return `${healthy.length}/${monitored.length}`;
+}
+
 /** Deferred recovery: vault had no registry at boot — keep retrying until it does. */
 function scheduleDeferredRegistryRecovery(): void {
   const DEFERRED_INTERVAL_MS = 10_000;
@@ -263,17 +271,11 @@ function scheduleDeferredRegistryRecovery(): void {
     InfrastructureRegistryService.checkAll(),
   ])
     .then(([serviceResults, infraResults]) => {
-      const serviceHealthyCount = serviceResults.filter(
-        (result) => result.healthy,
-      ).length;
-      const infraHealthyCount = infraResults.filter(
-        (result) => result.healthy,
-      ).length;
       logger.info(
-        `[ServiceRegistry] ${serviceHealthyCount}/${serviceResults.length} services healthy`,
+        `[ServiceRegistry] ${healthyShare(serviceResults)} services healthy`,
       );
       logger.info(
-        `[InfraRegistry] ${infraHealthyCount}/${infraResults.length} infrastructure healthy`,
+        `[InfraRegistry] ${healthyShare(infraResults)} infrastructure healthy`,
       );
     })
     .catch((error: unknown) => {
