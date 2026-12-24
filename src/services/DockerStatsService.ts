@@ -84,22 +84,30 @@ function isLocal(device: DeviceEntry): boolean {
   return device.dockerApi?.startsWith("unix://") ?? false;
 }
 
+/** What a caller of the containers waits for, a moment at most. */
+interface ListWaits {
+  /** A list taken now, of every device. */
+  newest?: boolean;
+  /** The first list of a device that was never read, and of no other. */
+  first?: boolean;
+}
+
 export default class DockerStatsService {
   /**
    * Every container of the Docker hosts (or of one), by name, as they were
-   * last seen: none of a device that was never read. `newest` is for a
-   * caller that misses one: it waits a moment for a list taken now.
+   * last seen: none of a device that was never read. Nothing is waited for
+   * unless the caller says so.
    */
   public static async getAll(
     deviceId?: string,
-    { newest = false }: { newest?: boolean } = {},
+    { newest = false, first = false }: ListWaits = {},
   ): Promise<ContainerStats[]> {
-    const refreshed = Promise.all(
-      dockerTargets(deviceId).map((target) =>
-        DockerStatsService._refreshList(target, newest),
-      ),
-    );
-    if (newest) await waitAtMost(refreshed);
+    const awaited = dockerTargets(deviceId).flatMap((target) => {
+      const isUnread = stateOf(target).collector.listedAt === 0;
+      const refreshed = DockerStatsService._refreshList(target, newest);
+      return newest || (first && isUnread) ? [refreshed] : [];
+    });
+    if (awaited.length > 0) await waitAtMost(Promise.all(awaited));
     return dockerTargets(deviceId)
       .flatMap((target) => stateOf(target).collector.containers(target.device))
       .sort(byName);

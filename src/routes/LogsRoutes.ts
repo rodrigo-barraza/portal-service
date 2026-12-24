@@ -29,7 +29,8 @@ const MAX_TAIL = 5000;
 router.get("/", async (_req: Request, res: Response) => {
   let containers: ContainerStats[] = [];
   try {
-    containers = await DockerStatsService.getAll();
+    // The answer has no word for a device still to be read.
+    containers = await DockerStatsService.getAll(undefined, { first: true });
   } catch (error: unknown) {
     // The list degrades to empty rather than failing the Logs page
     logger.error(`[Logs] Failed to list containers: ${getErrorMessage(error)}`);

@@ -499,6 +499,28 @@ describe("a request while a Docker is slow", () => {
     );
   });
 
+  it("waits for a first list where it asks to, and for no other", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setTimeout", "clearTimeout"],
+      now: Date.UTC(2026, 11, 23, 21),
+    });
+    docker.answers[NAS] = slowList();
+    const unread = service.getAll(undefined, { first: true });
+    expect(await isDone(unread)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await isDone(unread)).toBe(true);
+    await expect(unread).resolves.toEqual([]);
+
+    docker.answers[AWAY] = dockerWith([listed("notes")]);
+    pass(40);
+    await service.getAll(AWAY, { first: true });
+    docker.answers[AWAY] = slowList();
+    pass(40);
+    const known = service.getAll(AWAY, { first: true });
+    expect(await isDone(known)).toBe(true);
+    await expect(known).resolves.toHaveLength(1);
+  });
+
   it("waits a moment, and no longer, when it has changed something", async () => {
     vi.useFakeTimers({
       toFake: ["Date", "setTimeout", "clearTimeout"],

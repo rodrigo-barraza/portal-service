@@ -60,7 +60,8 @@ and says how old it is; a device that was never read is named with "Docker has
 not been read yet.", and one whose containers were changed since is `stale`. An
 action waits up to 1.5 s for the new readings before it answers, as does
 `/stats/invalidate`, so the next `GET` shows its result. Before the first walk
-of the disk `/stats/system` answers `503` with a `Retry-After`.
+of the disk `/stats/system` answers `503` with a `Retry-After`. Only `/logs`
+waits as long, for a device that was never read, since its list cannot name one.
 
 ## Access
 
