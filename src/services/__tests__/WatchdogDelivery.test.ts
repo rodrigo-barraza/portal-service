@@ -161,7 +161,7 @@ describe("a restart", () => {
   it("writes only what changed", async () => {
     const { store } = memoryStore();
     let writes = 0;
-    setup({
+    const { pullTargets } = setup({
       pullTargets: [target("notes-service", true), target("a-service", true)],
       store: {
         ...store,
@@ -173,6 +173,8 @@ describe("a restart", () => {
     });
     await WatchdogService.evaluate(T0);
     expect(writes).toBe(2);
+    // Asked again, with the same answer
+    for (const entry of pullTargets) entry.checkedAtMs = T0 + MINUTE / 2;
     await WatchdogService.evaluate(T0 + MINUTE);
     expect(writes).toBe(2);
   });

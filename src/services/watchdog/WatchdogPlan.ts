@@ -219,6 +219,18 @@ function decidedAtMs(state: WatchdogState, timings: AlertTimings): number {
 }
 
 /**
+ * Whether one that seems up was last asked before the pusher failed. Health
+ * rounds are a minute apart, so what failed with it may not show yet.
+ */
+function isYetToBeAsked(other: WatchdogState, pusher: WatchdogState): boolean {
+  return (
+    other.status === "up" &&
+    other.checkedAtMs !== null &&
+    other.checkedAtMs <= pusher.unhealthySinceMs!
+  );
+}
+
+/**
  * Whether a target's alert waits: others on its device are failing too but
  * aren't confirmed yet, or may be about to report it, and one message may
  * soon speak for all of them. It waits for each until that is decided, but
@@ -236,6 +248,12 @@ function isHeld(
   if (state.mode === "push" && nowMs < dueAtMs + timings.reportSettleMs)
     return onDevice.length > 1;
   const holdEndsAtMs = dueAtMs + timings.deviceHoldMs;
+  if (
+    state.mode === "push" &&
+    nowMs < holdEndsAtMs &&
+    onDevice.some((other) => isYetToBeAsked(other, state))
+  )
+    return true;
   return onDevice.some(
     (other) =>
       isUndecided(other, timings, nowMs) &&

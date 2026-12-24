@@ -71,6 +71,7 @@ export function toRecords(
         ...state,
         isObserved: false,
         firstFailedAtMs: state.status === "down" ? state.firstFailedAtMs : null,
+        checkedAtMs: null,
         listeningSinceMs: null,
         lastHeartbeatAtMs:
           state.lastHeartbeatAtMs === null

@@ -356,6 +356,70 @@ describe("pushers on one device", () => {
       expect(toldAt).toEqual([60]);
     });
 
+    // Both failed right after a health round, and the next is a minute later
+    it.each([
+      ["down", { healthy: false }, 150],
+      ["shaky", { healthy: true, missedCheck: true }, 210],
+    ])(
+      "tells a /fail in one message with what the next round finds %s",
+      async (_name, found, confirmedAt) => {
+        const { alerts, toldAt } = await passesAfterFail(
+          { pushTargets: [bot] },
+          (at) => [
+            {
+              ...notes(at < 120),
+              ...(at >= 60 && at < 120 ? found : {}),
+              checkedAtMs: FAILED_AT + (Math.floor(at / 60) * 60 - 5) * SECOND,
+            },
+          ],
+          300,
+        );
+        expect(alerts).toHaveLength(1);
+        expect(alerts[0]).toContain("2 of the 2");
+        expect(toldAt).toEqual([confirmedAt]);
+      },
+    );
+
+    it.each([
+      ["at the pass that knows all others up since", 55, 60],
+      ["after the hold when they aren't asked again", null, 90],
+    ])("tells a /fail alone %s", async (_name, askedAgainAt, expectedAt) => {
+      const { alerts, toldAt } = await passesAfterFail(
+        { pushTargets: [bot] },
+        (at) =>
+          ["notes-service", "prism"].map((id, index) => {
+            // The second one was asked in time for the pass before already
+            const nextAt = askedAgainAt && askedAgainAt - index * 40;
+            const isAsked = nextAt !== null && at >= nextAt;
+            return target(id, true, {
+              device: NAS,
+              checkedAtMs: FAILED_AT + (isAsked ? nextAt : -5) * SECOND,
+            });
+          }),
+        300,
+      );
+      expect(alerts).toEqual([
+        "🔴 **Lupos Bot** is DOWN — explicit failure report",
+      ]);
+      expect(toldAt).toEqual([expectedAt]);
+    });
+
+    it("tells of a silence at the next pass, for it began before the last round", async () => {
+      const { alerts, pullTargets } = setup({ pushTargets: [bot] });
+      await beat(bot.id, T0);
+      const silentAt = T0 + 4.5 * MINUTE;
+      pullTargets.push({
+        ...notes(true),
+        checkedAtMs: silentAt - 50 * SECOND,
+      });
+      await WatchdogService.evaluate(silentAt);
+      await WatchdogService.evaluate(silentAt + 30 * SECOND);
+      expect(alerts).toHaveLength(1);
+      expect(WatchdogService.getState(bot.id)?.lastDownAlertAtMs).toBe(
+        silentAt + 30 * SECOND,
+      );
+    });
+
     it("does not wait for one failure after another", async () => {
       // Each fails for 75 s, and the next begins before it is over
       const { alerts, toldAt } = await passesAfterFail(

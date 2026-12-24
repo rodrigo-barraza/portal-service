@@ -323,6 +323,7 @@ export default class WatchdogService {
     for (const target of deps.getPullTargets()) {
       liveIds.add(target.id);
       const state = ensureState({ ...target, mode: "pull" });
+      state.checkedAtMs = target.checkedAtMs ?? null;
       if (target.healthy === null) observeNothing(state, nowMs);
       else if (target.healthy) observeUp(state, nowMs, target.missedCheck);
       else

@@ -18,6 +18,8 @@ vi.mock("../InfrastructureRegistryService.ts", () => ({
 
 const { default: WatchdogService } = await import("../WatchdogService.ts");
 
+const CHECKED_AT = "2026-12-24T05:33:07.000Z";
+
 function status(id: string, state: string, extra = {}) {
   return {
     id,
@@ -25,6 +27,7 @@ function status(id: string, state: string, extra = {}) {
     status: state,
     statusReason: null,
     container: null,
+    checkedAt: CHECKED_AT,
     ...extra,
   };
 }
@@ -93,6 +96,9 @@ describe("the watchdog's targets", () => {
     expect(targets[1].downSinceMs).toBe(Date.parse("2026-11-10T04:00:00Z"));
     expect(targets[3].missedCheck).toBe(true);
     expect(targets[4].downSinceMs).toBeNull();
+    expect(targets.map(({ checkedAtMs }) => checkedAtMs)).toEqual(
+      Array(5).fill(Date.parse(CHECKED_AT)),
+    );
     expect(WatchdogService.deps.getPushTargetIds()).toEqual([
       { id: "bot", name: "bot", device: { id: "synology", name: "NAS" } },
     ]);

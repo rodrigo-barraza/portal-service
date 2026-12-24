@@ -18,6 +18,8 @@ export interface ObservedTarget {
   healthy: boolean | null;
   /** It counts as healthy, but its last check failed. */
   missedCheck?: boolean;
+  /** When it was last asked; null when it wasn't. */
+  checkedAtMs?: number | null;
   reason: string | null;
   /** When it really went down, where its container says so. */
   downSinceMs?: number | null;
@@ -36,6 +38,10 @@ function deviceOf(deviceId: string | undefined): WatchdogDevice | null {
 
 function toHealthy(status: HealthVerdict["status"]): boolean | null {
   return status === "unknown" ? null : status === "healthy";
+}
+
+function checkedAtMs({ checkedAt }: { checkedAt: string | null }) {
+  return checkedAt ? Date.parse(checkedAt) : null;
 }
 
 function stoppedSinceMs({ container }: HealthVerdict): number | null {
@@ -63,6 +69,7 @@ export function readPullTargets(): ObservedTarget[] {
       device: deviceOf(PROJECTS[status.id]?.device),
       healthy: toHealthy(status.status),
       missedCheck: status.healthy && status.error !== null,
+      checkedAtMs: checkedAtMs(status),
       reason: status.statusReason,
       downSinceMs: stoppedSinceMs(status),
     }));
@@ -80,6 +87,7 @@ export function readPullTargets(): ObservedTarget[] {
       device: deviceOf(INFRASTRUCTURE[status.id]?.device),
       healthy: toHealthy(status.status),
       missedCheck: status.healthy && status.error !== null,
+      checkedAtMs: checkedAtMs(status),
       reason: status.statusReason,
       downSinceMs: stoppedSinceMs(status),
     }));

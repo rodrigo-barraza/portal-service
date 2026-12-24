@@ -33,6 +33,8 @@ export interface WatchdogState {
    * missed one check and the next one decides.
    */
   firstFailedAtMs: number | null;
+  /** When it was last asked (pull mode only), epoch ms. */
+  checkedAtMs: number | null;
   /** Last successful push heartbeat (push mode only), epoch ms. */
   lastHeartbeatAtMs: number | null;
   /** When this process began to listen for a target it only knows from the store. */
@@ -75,6 +77,7 @@ export function newState(
     status: "pending",
     isObserved: false,
     firstFailedAtMs: null,
+    checkedAtMs: null,
     lastHeartbeatAtMs: null,
     listeningSinceMs: null,
     unhealthySinceMs: null,
