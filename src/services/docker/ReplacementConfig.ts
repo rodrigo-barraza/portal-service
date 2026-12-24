@@ -182,7 +182,7 @@ export interface Replacement {
 export function planReplacement(
   original: OriginalContainer,
   runningImage: DockerConfig,
-  imageId: string,
+  image: { tag: string; id: string },
 ): Replacement {
   const hostConfig = original.HostConfig ?? {};
   const networkMode = String(hostConfig.NetworkMode ?? "");
@@ -200,7 +200,7 @@ export function planReplacement(
   // Compose compares this label with the image to see what is up to date.
   const labels = mapOf(config.Labels);
   if (COMPOSE_IMAGE_LABEL in labels) {
-    labels[COMPOSE_IMAGE_LABEL] = imageId;
+    labels[COMPOSE_IMAGE_LABEL] = image.id;
   }
 
   // Creation-time fields only: the assigned address, endpoint id and MAC
@@ -221,8 +221,9 @@ export function planReplacement(
   return {
     payload: {
       ...config,
-      // By id: a deploy may move the tag before the container is made.
-      Image: imageId,
+      // By tag, since Docker lists a container under what it was made from.
+      // Whoever creates it checks that the tag still meant this image.
+      Image: image.tag,
       HostConfig: { ...hostConfig, ...mountsByName(original) },
       NetworkingConfig: {
         EndpointsConfig: first ? Object.fromEntries([first]) : {},

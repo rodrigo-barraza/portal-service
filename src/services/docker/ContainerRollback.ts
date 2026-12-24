@@ -103,11 +103,10 @@ async function planRollback(
     runningImageId: original.Image,
     previousImageId: previous.Id,
     latestImageId: latest?.Id ?? null,
-    replacement: planReplacement(
-      original,
-      runningImage.Config ?? {},
-      previous.Id,
-    ),
+    replacement: planReplacement(original, runningImage.Config ?? {}, {
+      tag: `${imageName}:latest`,
+      id: previous.Id,
+    }),
     newName: `${container.name}-rollback-new-${suffix}`,
     oldName: `${container.name}-rollback-old-${suffix}`,
   };
@@ -186,6 +185,13 @@ async function createReplacement(
   hold(replacementId);
 
   try {
+    const { Image: madeFrom } = await inspectContainer(device, replacementId);
+    if (madeFrom !== plan.previousImageId) {
+      throw new HttpError(
+        `A deploy moved ${plan.imageName}:latest during the rollback.`,
+        502,
+      );
+    }
     for (const [network, endpoint] of replacement.furtherNetworks) {
       await post(
         device,

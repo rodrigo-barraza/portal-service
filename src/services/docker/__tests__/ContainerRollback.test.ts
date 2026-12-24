@@ -122,7 +122,7 @@ describe("a rollback that works", () => {
       "NODE_VERSION=24",
     ]);
     expect(config).toMatchObject({
-      Image: "sha-old",
+      Image: "notes-service:latest",
       Cmd: ["node", "src/index.js"],
       WorkingDir: "/srv",
       Healthcheck: { Test: ["CMD", "check-old"] },
@@ -183,15 +183,18 @@ describe("a rollback that works", () => {
     });
   });
 
-  it("installs its own image though a deploy moves the tag meanwhile", async () => {
+  it("changes nothing when a deploy moves the tag meanwhile", async () => {
     engine.images.set("sha-deploy", structuredClone(NEW_IMAGE));
     engine.before = (call) => {
       if (call === "POST /containers/create") {
         engine.tags.set(`${NAME}:latest`, "sha-deploy");
       }
     };
-    await rollback();
-    expect(engine.containers[0].image).toBe("sha-old");
+    await expect(rollback()).rejects.toThrow(
+      /A deploy moved notes-service:latest during the rollback\. The container was not touched\./,
+    );
+    expect(engine.containers).toEqual([original]);
+    expect(original).toMatchObject({ name: NAME, running: true });
     expect(engine.tags.get(`${NAME}:latest`)).toBe("sha-deploy");
   });
 

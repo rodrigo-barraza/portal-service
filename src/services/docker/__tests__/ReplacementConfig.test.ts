@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { operatorConfig, planReplacement } from "../ReplacementConfig.ts";
 
-const IMAGE = "sha256:0ld";
+const IMAGE = { tag: "notes:latest", id: "sha256:0ld" };
 const volume = (Name: string, Destination: string, RW = true) => ({
   Type: "volume",
   Name,
@@ -64,9 +64,9 @@ describe("operatorConfig", () => {
 });
 
 describe("planReplacement", () => {
-  it("creates from the image it was given, not from a tag", () => {
-    const original = { Id: "a".repeat(64), Config: { Image: "notes:latest" } };
-    expect(planReplacement(original, {}, IMAGE).payload.Image).toBe(IMAGE);
+  it("creates from the tag, so that Docker lists it under a name", () => {
+    const original = { Id: "a".repeat(64), Config: { Image: "sha256:0ff" } };
+    expect(planReplacement(original, {}, IMAGE).payload.Image).toBe(IMAGE.tag);
   });
 
   it("asks for each volume by its name, and once", () => {

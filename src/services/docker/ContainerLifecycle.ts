@@ -18,6 +18,8 @@ export interface HealthCheckConfig {
 
 export interface ContainerInspect {
   Id: string;
+  /** The id of the image it was made from. */
+  Image?: string;
   Name?: string;
   RestartCount?: number;
   State?: {
