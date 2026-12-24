@@ -43,41 +43,91 @@ const TOOLS_BUCKETS = [
   },
 ];
 
-const DAY_AGO = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
-const LLM_ROLLUPS = [
-  {
-    _id: { provider: "google", day: DAY_AGO },
-    requests: 10,
-    errors: 0,
-    unknown: 0,
-    unpriced: 0,
-    estimatedCost: 1.5,
-  },
-  {
-    _id: { provider: "anthropic", day: DAY_AGO },
-    requests: 8,
-    errors: 1,
-    unknown: 4,
-    unpriced: 2,
-    estimatedCost: 0.25,
-  },
-  {
-    _id: { provider: "moonshot", day: DAY_AGO },
-    requests: 3,
-    errors: 0,
-    unknown: 3,
-    unpriced: 0,
-    estimatedCost: 0,
-  },
-  {
-    _id: { provider: "ollama", day: DAY_AGO },
-    requests: 50,
-    errors: 0,
-    unknown: 0,
-    unpriced: 50,
-    estimatedCost: 0,
-  },
+const DAY_AGO = new Date(Date.now() - 86_400_000).toISOString();
+
+/** Requests as prism logs them; without a price where it couldn't tell one. */
+function requests(
+  provider: string,
+  count: number,
+  success: boolean | null,
+  estimatedCost?: number | null,
+) {
+  return Array.from({ length: count }, () => ({
+    provider,
+    createdAt: DAY_AGO,
+    success,
+    ...(estimatedCost === undefined ? {} : { estimatedCost }),
+  }));
+}
+
+const PRISM_REQUESTS = [
+  ...requests("google", 6, true, 0.25),
+  ...requests("google", 1, true, 0),
+  ...requests("google", 3, null),
+  ...requests("anthropic", 1, true, 0.25),
+  ...requests("anthropic", 2, true, null),
+  ...requests("anthropic", 1, false),
+  ...requests("anthropic", 4, null),
+  ...requests("moonshot", 3, null),
+  ...requests("openai", 2, true, 0),
+  ...requests("elevenlabs", 1, true, 0.5),
+  ...requests("elevenlabs", 1, false, 0.25),
+  ...requests("ollama", 50, true, null),
 ];
+
+/** What Mongo makes of an expression, for the operators the rollup uses. */
+function evaluate(expression: unknown, document: object): unknown {
+  if (typeof expression === "string" && expression.startsWith("$"))
+    return (document as Record<string, unknown>)[expression.slice(1)];
+  if (Array.isArray(expression))
+    return expression.map((item) => evaluate(item, document));
+  if (expression === null || typeof expression !== "object") return expression;
+  const [[operator, operands]] = Object.entries(expression);
+  const value = evaluate(operands, document) as never;
+  switch (operator) {
+    case "$cond":
+      return value[0] ? value[1] : value[2];
+    case "$eq":
+      return value[0] === value[1];
+    case "$in":
+      return (value[1] as unknown[]).includes(value[0]);
+    case "$isNumber":
+      return typeof value === "number";
+    case "$toString":
+      return String(value);
+    case "$substrCP":
+      return String(value[0]).slice(value[1], value[1] + value[2]);
+    default:
+      throw new Error(`This Mongo doesn't know ${operator}`);
+  }
+}
+
+type Rollup = Record<string, number> & { _id: Record<string, unknown> };
+
+function group({
+  _id: key,
+  ...sums
+}: { _id: object } & Record<string, { $sum: unknown }>): Rollup[] {
+  const groups = new Map<string, Rollup>();
+  for (const request of PRISM_REQUESTS) {
+    const _id = Object.fromEntries(
+      Object.entries(key).map(([name, value]) => [
+        name,
+        evaluate(value, request),
+      ]),
+    );
+    const id = JSON.stringify(_id);
+    const rollup = groups.get(id) ?? ({ _id } as Rollup);
+    for (const [name, { $sum }] of Object.entries(sums)) {
+      const added = evaluate($sum, request);
+      rollup[name] =
+        (rollup[name] ?? 0) + (typeof added === "number" ? added : 0);
+    }
+    groups.set(id, rollup);
+  }
+  return [...groups.values()];
+}
+
 let isPrismReadable = true;
 
 vi.mock("../../config.ts", () => ({
@@ -97,7 +147,10 @@ vi.mock("../../wrappers/MongoWrapper.ts", () => ({
         : isPrismReadable
           ? {
               collection: () => ({
-                aggregate: () => ({ toArray: async () => LLM_ROLLUPS }),
+                aggregate: ([, { $group }]: [
+                  object,
+                  { $group: Parameters<typeof group>[0] },
+                ]) => ({ toArray: async () => group($group) }),
               }),
             }
           : null,
@@ -106,6 +159,7 @@ vi.mock("../../wrappers/MongoWrapper.ts", () => ({
 
 const { default: ExternalProviderUsageService } =
   await import("../ExternalProviderUsageService.ts");
+const { mergeGoogleUsage } = await import("../external-usage/UsageMerge.ts");
 
 async function read(period: string) {
   const summary = await ExternalProviderUsageService.getSummary(period);
@@ -121,7 +175,13 @@ describe("ExternalProviderUsageService.getSummary", () => {
     const { summary, byId } = await read("30d");
     expect(
       summary.services.map((service) => service.serviceIdentifier).sort(),
-    ).toEqual(["api.spotify.com", "llm:anthropic", "llm:moonshot"]);
+    ).toEqual([
+      "api.spotify.com",
+      "llm:anthropic",
+      "llm:elevenlabs",
+      "llm:moonshot",
+      "llm:openai",
+    ]);
     expect(
       summary.googleServices.map((service) => service.serviceIdentifier).sort(),
     ).toEqual([
@@ -152,19 +212,58 @@ describe("ExternalProviderUsageService.getSummary", () => {
     });
   });
 
-  it("says when a price is missing, and only where spend is tracked", async () => {
+  it("counts as priced what has a price, also of 0, whatever became of the call", async () => {
     const { byId } = await read("30d");
     expect(byId("llm:google")).toMatchObject({
+      totalRequests: 10,
       estimatedCost: 1.5,
-      costKnown: true,
-      pricedRequests: 10,
+      costKnown: false,
+      pricedRequests: 7,
     });
     expect(byId("llm:anthropic")).toMatchObject({
       estimatedCost: 0.25,
       costKnown: false,
-      pricedRequests: 6,
+      pricedRequests: 1,
+    });
+    expect(byId("llm:openai")).toMatchObject({
+      estimatedCost: 0,
+      costKnown: true,
+      pricedRequests: 2,
+    });
+    expect(byId("llm:elevenlabs")).toMatchObject({
+      estimatedCost: 0.75,
+      costKnown: true,
+      pricedRequests: 2,
     });
     expect(byId("api.spotify.com")).not.toHaveProperty("costKnown");
+  });
+
+  it("knows no spend of calls that all have yet to end", async () => {
+    const { byId } = await read("30d");
+    const moonshot = byId("llm:moonshot")!;
+    expect(moonshot).toMatchObject({ costKnown: false, pricedRequests: 0 });
+    expect(moonshot.estimatedCost).toBeUndefined();
+  });
+
+  it("gives Cloud Monitoring's Gemini row the same count of priced calls", async () => {
+    const { summary, byId } = await read("30d");
+    const services = [
+      {
+        ...byId("llm:google")!,
+        serviceIdentifier: "generativelanguage.googleapis.com",
+        source: "cloud" as const,
+      },
+    ];
+    const merged = mergeGoogleUsage(
+      { services, projects: [] },
+      summary.googleServices,
+    );
+    expect(merged[0]).toMatchObject({
+      source: "cloud",
+      totalRequests: 10,
+      costKnown: false,
+      pricedRequests: 7,
+    });
   });
 
   it("still answers, and says which records it couldn't read", async () => {

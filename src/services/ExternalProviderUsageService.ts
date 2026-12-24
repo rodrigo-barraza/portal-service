@@ -79,8 +79,8 @@ interface LlmDailyRollup {
   requests: number;
   errors: number;
   unknown: number;
-  /** Succeeded, but its model has no known price. */
-  unpriced: number;
+  /** With a price on record, which may be 0. Calls that failed or never ended often have none. */
+  priced: number;
   estimatedCost: number;
 }
 
@@ -196,23 +196,10 @@ export default class ExternalProviderUsageService {
               unknown: {
                 $sum: { $cond: [{ $in: ["$success", [true, false]] }, 0, 1] },
               },
-              unpriced: {
-                $sum: {
-                  $cond: [
-                    {
-                      $and: [
-                        { $eq: ["$success", true] },
-                        {
-                          $eq: [{ $ifNull: ["$estimatedCost", null] }, null],
-                        },
-                      ],
-                    },
-                    1,
-                    0,
-                  ],
-                },
+              priced: {
+                $sum: { $cond: [{ $isNumber: "$estimatedCost" }, 1, 0] },
               },
-              estimatedCost: { $sum: { $ifNull: ["$estimatedCost", 0] } },
+              estimatedCost: { $sum: "$estimatedCost" },
             },
           },
         ],
@@ -229,7 +216,7 @@ export default class ExternalProviderUsageService {
 
     const perProvider = new Map<
       string,
-      { estimatedCost: number; unpriced: number; days: DailyCounts }
+      { estimatedCost: number; priced: number; days: DailyCounts }
     >();
     for (const rollup of rollups) {
       const provider = resolveProviderBaseType(
@@ -239,11 +226,11 @@ export default class ExternalProviderUsageService {
 
       let entry = perProvider.get(provider);
       if (!entry) {
-        entry = { estimatedCost: 0, unpriced: 0, days: new Map() };
+        entry = { estimatedCost: 0, priced: 0, days: new Map() };
         perProvider.set(provider, entry);
       }
       entry.estimatedCost += rollup.estimatedCost;
-      entry.unpriced += rollup.unpriced;
+      entry.priced += rollup.priced;
       addToDay(entry.days, rollup._id.day, rollup);
     }
 
@@ -255,10 +242,9 @@ export default class ExternalProviderUsageService {
         consumer: "prism-service",
         source: "local",
         ...totals,
-        estimatedCost:
-          entry.estimatedCost > 0 ? entry.estimatedCost : undefined,
-        costKnown: entry.unpriced === 0,
-        pricedRequests: totals.totalRequests - entry.unpriced,
+        estimatedCost: entry.priced > 0 ? entry.estimatedCost : undefined,
+        costKnown: entry.priced === totals.totalRequests,
+        pricedRequests: entry.priced,
       };
     });
   }

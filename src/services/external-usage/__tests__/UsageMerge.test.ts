@@ -1,6 +1,7 @@
 // ─── Usage merge ────────────────────────────────────────────
-// Google's calls are counted once: for all that is behind one host, from
-// whichever of Cloud Monitoring and our own records counted more.
+// Google's calls are counted once: each API from whichever of Cloud
+// Monitoring and our own records counted more, and calls that are only
+// known by a shared host never beside the APIs they may be of.
 
 import { describe, expect, it } from "vitest";
 import type { CloudProjectAnswer } from "../../GoogleCloudUsageService.ts";
@@ -9,6 +10,7 @@ import {
   isShownFromCloud,
   mergeGoogleUsage,
   ownRowsFor,
+  sharedRowFor,
 } from "../UsageMerge.ts";
 import type { ApiUsageSummary } from "../UsageTypes.ts";
 
@@ -102,6 +104,55 @@ describe("mergeGoogleUsage", () => {
     ]);
   });
 
+  /** The rows shown of [name, requests] on either side. */
+  function shown(
+    cloudCalls: Record<string, number>,
+    ownCalls: Record<string, number>,
+  ) {
+    const rows = (calls: Record<string, number>, source: "cloud" | "local") =>
+      Object.entries(calls).map(([name, totalRequests]) =>
+        row(`${name}.googleapis.com`, source, { totalRequests }),
+      );
+    const cloud = {
+      services: rows(cloudCalls, "cloud"),
+      projects: [project("keys", false), project("own", true)],
+    };
+    return ids(mergeGoogleUsage(cloud, rows(ownCalls, "local"))).map((id) =>
+      id.replace(".googleapis.com", ""),
+    );
+  }
+
+  it("keeps every API that has a name of its own", () => {
+    // No call was recorded at the host they could share
+    expect(shown({ customsearch: 50 }, { youtube: 40 })).toEqual([
+      "cloud customsearch",
+      "local youtube",
+    ]);
+    expect(
+      shown({ customsearch: 50, youtube: 3 }, { youtube: 40, drive: 1 }),
+    ).toEqual(["cloud customsearch", "local youtube", "local drive"]);
+  });
+
+  it("weighs calls of a shared host against what they may be, and nothing else", () => {
+    // The 5 may be searches; YouTube's 40 at its own host are not
+    expect(shown({ customsearch: 50 }, { youtube: 40, www: 5 })).toEqual([
+      "cloud customsearch",
+      "local youtube",
+    ]);
+    expect(shown({ customsearch: 50 }, { youtube: 40, www: 60 })).toEqual([
+      "local youtube",
+      "local www",
+    ]);
+    // Cloud Monitoring's 30 are the 10 at one host and 20 of the other's
+    expect(shown({ youtube: 30 }, { youtube: 10, www: 25 })).toEqual([
+      "local youtube",
+      "local www",
+    ]);
+    expect(shown({ youtube: 40 }, { youtube: 10, www: 25 })).toEqual([
+      "cloud youtube",
+    ]);
+  });
+
   it("takes the source that counted more for all that is behind a host", () => {
     // 90 of the 100 calls went through a project Google wouldn't report
     const cloud = {
@@ -180,13 +231,22 @@ describe("a card's own chart", () => {
     expect(named("places.googleapis.com")).toEqual([
       "local places.googleapis.com",
     ]);
-    expect(named("geocoding-backend.googleapis.com")).toEqual([
-      "local maps.googleapis.com",
-    ]);
     expect(named("generativelanguage.googleapis.com")).toEqual([
       "local llm:google",
     ]);
     expect(named("airquality.googleapis.com")).toEqual([]);
+  });
+
+  it("knows a host's calls from an API's own", () => {
+    expect(ownRowsFor("geocoding-backend.googleapis.com", own)).toEqual([]);
+    const shared = (name: string) =>
+      sharedRowFor(name, own)?.serviceIdentifier ?? null;
+    expect(shared("geocoding-backend.googleapis.com")).toBe(
+      "maps.googleapis.com",
+    );
+    expect(shared("maps.googleapis.com")).toBeNull();
+    expect(shared("youtube.googleapis.com")).toBeNull();
+    expect(shared("pollen.googleapis.com")).toBeNull();
   });
 });
 

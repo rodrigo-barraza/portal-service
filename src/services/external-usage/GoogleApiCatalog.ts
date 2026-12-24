@@ -179,6 +179,11 @@ export function hostGroupOf(serviceIdentifier: string): string {
     : serviceIdentifier;
 }
 
+/** Whether calls recorded under this name may be of any API behind the host. */
+export function isSharedHost(serviceIdentifier: string): boolean {
+  return serviceIdentifier === MAPS_HOST || serviceIdentifier === SHARED_HOST;
+}
+
 const SHARED_HOST_METADATA: Record<string, GoogleCloudApiMetadata> = {
   [MAPS_HOST]: {
     displayName: "Google Maps APIs",

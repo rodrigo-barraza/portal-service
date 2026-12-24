@@ -78,7 +78,7 @@ vi.mock("../../../wrappers/MongoWrapper.ts", () => ({
               requests: state.geminiCalls,
               errors: 0,
               unknown: 0,
-              unpriced: 0,
+              priced: state.geminiCalls,
               estimatedCost: 1,
             },
           ],
@@ -90,11 +90,16 @@ vi.mock("../../../wrappers/MongoWrapper.ts", () => ({
 
 async function chart(service: string) {
   const { getGoogleTimeSeries } = await import("../GoogleChart.ts");
-  const { displayName, source, series } = await getGoogleTimeSeries(
+  const { displayName, source, reason, series } = await getGoogleTimeSeries(
     service,
     "30d",
   );
-  return { displayName, source, requests: series.map((day) => day.requests) };
+  return {
+    displayName,
+    source,
+    requests: series.map((day) => day.requests),
+    ...(reason ? { reason } : {}),
+  };
 }
 
 beforeEach(() => {
@@ -131,13 +136,18 @@ describe("getGoogleTimeSeries", () => {
       state.detailRefusedBy = refusing;
       expect(await chart("geocoding-backend.googleapis.com")).toEqual({
         displayName: "Google Maps APIs",
-        source: "local",
+        source: "local-shared",
         requests: [80],
+        reason: expect.stringContaining(
+          "maps.googleapis.com, which serves several APIs",
+        ),
       });
       expect(await chart("generativelanguage.googleapis.com")).toEqual({
         displayName: "Gemini API",
         source: "local",
         requests: [5],
+        reason:
+          "Cloud Monitoring gave no answer for this API, so these are the calls in our own records",
       });
     },
   );
@@ -167,14 +177,43 @@ describe("getGoogleTimeSeries", () => {
     });
   });
 
-  it("adds our records up where several hosts serve the same APIs", async () => {
-    state.cloud = { own: { "customsearch.googleapis.com": 50 } };
+  it("never answers for one API with the calls of another", async () => {
+    state.cloud = {
+      own: {
+        "customsearch.googleapis.com": 50,
+        "youtube.googleapis.com": 60,
+      },
+    };
     state.detailRefusedBy = ["own"];
     state.own = { "www.googleapis.com": 30, "youtube.googleapis.com": 4 };
-    expect(await chart("customsearch.googleapis.com")).toEqual({
+    // The host's 30 may be of it, YouTube's own 4 can't be
+    expect(await chart("customsearch.googleapis.com")).toMatchObject({
       displayName: "YouTube, Search and Calendar APIs",
+      source: "local-shared",
+      requests: [30],
+    });
+    expect(await chart("youtube.googleapis.com")).toEqual({
+      displayName: "YouTube Data API v3",
       source: "local",
-      requests: [34],
+      requests: [4],
+      reason: expect.stringContaining("among those to www.googleapis.com"),
+    });
+  });
+
+  it("fails where only a sibling has records", async () => {
+    state.cloud = { own: { "customsearch.googleapis.com": 50 } };
+    state.detailRefusedBy = ["own"];
+    state.own = { "youtube.googleapis.com": 4 };
+    await expect(chart("customsearch.googleapis.com")).rejects.toThrow();
+  });
+
+  it("adds up what one API is recorded under", async () => {
+    state.cloud = {};
+    state.own = { "generativelanguage.googleapis.com": 2 };
+    expect(await chart("generativelanguage.googleapis.com")).toEqual({
+      displayName: "Gemini API",
+      source: "local",
+      requests: [7],
     });
   });
 });

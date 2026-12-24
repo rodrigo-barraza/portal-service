@@ -29,11 +29,11 @@ export interface ApiUsageSummary {
   unknownRequests: number;
   /** Errors among the calls whose outcome is recorded; null when there are none. */
   errorRate: number | null;
-  /** Summed estimated spend; absent where nothing with a price was used. */
+  /** Summed estimated spend; absent where no call has a recorded price. */
   estimatedCost?: number;
   /**
    * Only for APIs whose spend is tracked. False when `estimatedCost` leaves
-   * calls out, and is then the least they cost.
+   * calls out, whatever became of them, and is then the least they cost.
    */
   costKnown?: boolean;
   /** Beside `costKnown`: how many of the calls `estimatedCost` covers. */
@@ -44,8 +44,13 @@ export interface ApiUsageSummary {
 export interface CloudUsageTimeSeriesResponse {
   serviceIdentifier: string;
   displayName: string;
-  /** Whose count the series is, as in ApiUsageSummary. */
-  source: ApiUsageSummary["source"];
+  /**
+   * Whose count the series is, as in ApiUsageSummary. "local-shared" is our
+   * own count of all calls to a host this API shares with others.
+   */
+  source: ApiUsageSummary["source"] | "local-shared";
+  /** Why the series isn't what the API's card counts, in words for the page. */
+  reason?: string;
   series: TimeSeriesDataPoint[];
   period: string;
   fetchedAt: string;
