@@ -34,6 +34,14 @@ export class DockerTimeoutError extends Error {
   }
 }
 
+/** Docker was not asked, for the reason given in plain words. */
+export class DockerAwayError extends Error {
+  public constructor(reason: string) {
+    super(reason);
+    this.name = "DockerAwayError";
+  }
+}
+
 const SOCKET_ERROR_WORDS: Record<string, string> = {
   ECONNREFUSED: "Docker refused the connection.",
   ECONNRESET: "Docker closed the connection.",
@@ -48,6 +56,7 @@ const SOCKET_ERROR_WORDS: Record<string, string> = {
 };
 
 export function describeDockerError(error: unknown): string {
+  if (error instanceof DockerAwayError) return error.message;
   if (error instanceof DockerTimeoutError) {
     return "Docker did not answer in time.";
   }

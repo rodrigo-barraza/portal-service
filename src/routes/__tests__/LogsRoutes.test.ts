@@ -42,7 +42,9 @@ let engine: http.Server;
 let portal: http.Server;
 let base: string;
 let answerLogs: Handler;
+let answerInspect: Handler;
 let logRequestClosed: Promise<void>;
+let inspectClosed: Promise<void>;
 let limits: ConstructorParameters<typeof LogStream>[2];
 
 const NOTES = { name: "notes", device: "synology", state: "running" };
@@ -62,7 +64,10 @@ beforeAll(async () => {
   };
   engine = http.createServer((request, response) => {
     if (request.url?.endsWith("/json")) {
-      response.end(JSON.stringify({ Config: { Tty: false } }));
+      inspectClosed = new Promise((resolve) => {
+        response.on("close", () => resolve());
+      });
+      answerInspect(request, response);
       return;
     }
     logRequestClosed = new Promise((resolve) => {
@@ -108,6 +113,8 @@ beforeEach(() => {
   limits = { answerMs: 60, followSilenceMs: 60, unreadBytes: 1 << 20 };
   stats.getAll.mockResolvedValue([NOTES]);
   stats.getDeviceReadings.mockReturnValue([]);
+  answerInspect = (_, response) =>
+    response.end(JSON.stringify({ Config: { Tty: false } }));
 });
 afterEach(() => void vi.clearAllMocks());
 
@@ -136,6 +143,15 @@ describe("GET /logs/:containerName", () => {
     ]);
     answerLogs = (_, response) => response.end(line("still here\n"));
     expect((await read("/logs/notes")).text).toContain("still here");
+  });
+
+  it("finds a container that is younger than the last list", async () => {
+    stats.getAll.mockImplementation(
+      async (_device: string, options?: { newest?: boolean }) =>
+        options?.newest ? [NOTES] : [],
+    );
+    answerLogs = (_, response) => response.end(line("just started\n"));
+    expect((await read("/logs/notes")).text).toContain("just started");
   });
 
   it("answers 200 with Docker's reason when Docker refuses the log", async () => {
@@ -183,6 +199,16 @@ describe("a log that goes silent", () => {
     const { text } = await read("/quick");
     expect(text).toContain('{"error":"Docker did not open the log."}');
     await logRequestClosed;
+  });
+
+  it("ends with a reason, and in time, when Docker does not say how it is framed", async () => {
+    const opened = vi.fn<Handler>();
+    answerLogs = opened;
+    answerInspect = () => {};
+    const { text } = await read("/quick");
+    expect(text).toContain('{"error":"Docker did not open the log."}');
+    await inspectClosed;
+    expect(opened).not.toHaveBeenCalled();
   });
 
   it("ends with a reason when a finished log stops half way", async () => {
@@ -234,6 +260,21 @@ describe("a client that has gone", () => {
     }
     leaving.abort();
     await logRequestClosed;
+  });
+
+  it("lets go of Docker when it leaves before the log is opened", async () => {
+    limits = { ...limits!, answerMs: 60_000 };
+    const opened = vi.fn<Handler>();
+    answerLogs = opened;
+    let ask = () => {};
+    const asked = new Promise<void>((resolve) => (ask = resolve));
+    answerInspect = () => ask();
+    const leaving = new AbortController();
+    await fetch(`${base}/quick?follow=1`, { signal: leaving.signal });
+    await asked;
+    leaving.abort();
+    await inspectClosed;
+    expect(opened).not.toHaveBeenCalled();
   });
 
   it("never opens the log when it left before the stream began", async () => {

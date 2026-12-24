@@ -9,6 +9,7 @@
 // two; the figures come out right from its answer as well.
 
 import { seconds } from "@rodrigo-barraza/utilities-library";
+import type { DockerCallOptions } from "../../wrappers/DockerClient.ts";
 import { describeDockerError } from "../../wrappers/DockerErrors.ts";
 import {
   DockerStatsParser,
@@ -25,7 +26,7 @@ const TWO_SAMPLES_TIMEOUT_MS = seconds(15);
 
 export type DockerGet = <T>(
   requestPath: string,
-  timeoutMs?: number,
+  options?: DockerCallOptions,
 ) => Promise<T>;
 
 /** The last answer to a container's stats call: figures, or why there are none. */
@@ -45,7 +46,7 @@ function askDocker(
   const path = `/containers/${id}/stats?stream=false`;
   return samples === "one"
     ? get(`${path}&one-shot=true`)
-    : get(path, TWO_SAMPLES_TIMEOUT_MS);
+    : get(path, { timeout: TWO_SAMPLES_TIMEOUT_MS });
 }
 
 export class FiguresReader {

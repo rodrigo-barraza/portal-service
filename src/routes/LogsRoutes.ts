@@ -59,8 +59,15 @@ async function findContainer(
   name: string,
   deviceId: string | undefined,
 ): Promise<ContainerStats> {
-  const containers = await DockerStatsService.getAll(deviceId);
-  const found = containers.find((container) => container.name === name);
+  const named = (container: ContainerStats) => container.name === name;
+  const known = (await DockerStatsService.getAll(deviceId)).find(named);
+  if (known) return known;
+
+  // It may be younger than the list.
+  const containers = await DockerStatsService.getAll(deviceId, {
+    newest: true,
+  });
+  const found = containers.find(named);
   if (found) return found;
 
   const unread = DockerStatsService.getDeviceReadings(deviceId).filter(

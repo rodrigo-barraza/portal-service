@@ -15,6 +15,7 @@ import type { DeviceEntry } from "../../types.ts";
 import logger from "../../utils/logger.ts";
 import { DockerClient } from "../../wrappers/DockerClient.ts";
 import { describeDockerError } from "../../wrappers/DockerErrors.ts";
+import { inspectContainer } from "../../services/docker/ContainerRunning.ts";
 import { createLineSplitter, shouldIncludeLine } from "./LogFilters.ts";
 
 // Docker mux stream type (1 = stdout, 2 = stderr)
@@ -63,6 +64,7 @@ export class LogStream {
   private stopHeartbeat: () => void = () => {};
   private silence: ReturnType<typeof setTimeout> | null = null;
   private dockerRequest: ClientRequest | null = null;
+  private readonly over = new AbortController();
   private finished = false;
   private totalLines = 0;
   private emittedLines = 0;
@@ -104,9 +106,10 @@ export class LogStream {
       since: request.since,
     });
 
+    // One limit for both questions: how the log is framed, and the log.
+    this.waitAtMost(this.limits.answerMs, "Docker did not open the log.");
     const isTty = await this.readsRaw();
     if (this.finished) return;
-    this.waitAtMost(this.limits.answerMs, "Docker did not open the log.");
     try {
       this.dockerRequest = this.open(isTty);
       this.dockerRequest.once("response", () => this.heard());
@@ -121,13 +124,12 @@ export class LogStream {
    */
   private async readsRaw(): Promise<boolean> {
     try {
-      const inspect = await DockerClient.dockerGetJson<{
-        Config?: { Tty?: boolean };
-      }>(
+      const { Config } = await inspectContainer(
         this.request.device,
-        `/containers/${encodeURIComponent(this.request.containerName)}/json`,
+        this.request.containerName,
+        { signal: this.over.signal },
       );
-      return inspect.Config?.Tty === true;
+      return Config?.Tty === true;
     } catch {
       // Assume non-TTY (the overwhelmingly common case); if Docker refuses
       // the log as well, that is what gets reported.
@@ -248,6 +250,7 @@ export class LogStream {
   /** Let go of Docker and of the timers, whoever ended first. */
   private release(): void {
     this.finished = true;
+    this.over.abort();
     this.stopHeartbeat();
     if (this.silence) clearTimeout(this.silence);
     this.silence = null;

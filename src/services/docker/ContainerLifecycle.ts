@@ -7,6 +7,15 @@ import type { ContainerLifecycle } from "../../types.ts";
 
 const REFRESH_AFTER_MS = 5 * 60_000;
 
+/** Durations are nanoseconds, and 0 stands for Docker's default. */
+export interface HealthCheckConfig {
+  Test?: string[] | null;
+  Interval?: number;
+  Timeout?: number;
+  StartPeriod?: number;
+  Retries?: number;
+}
+
 export interface ContainerInspect {
   Id: string;
   Name?: string;
@@ -22,6 +31,7 @@ export interface ContainerInspect {
     FinishedAt?: string;
     Health?: { Status?: string } | null;
   };
+  Config?: { Tty?: boolean; Healthcheck?: HealthCheckConfig | null };
   HostConfig?: { RestartPolicy?: { Name?: string } } & Record<string, unknown>;
 }
 

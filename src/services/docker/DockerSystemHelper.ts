@@ -15,7 +15,7 @@ export class DockerSystemHelper {
     const infoResponseBody = await DockerClient.dockerGet(
       deviceEntry,
       "/info",
-      timeoutMs,
+      { timeout: timeoutMs },
     );
     const infoParsed = JSON.parse(infoResponseBody);
     return {
@@ -34,8 +34,12 @@ export class DockerSystemHelper {
     systemRequestTimeout: number = 30000,
   ): Promise<Record<string, unknown>> {
     const [infoResponseBody, diskFreeResponseBody] = await Promise.all([
-      DockerClient.dockerGet(deviceEntry, "/info", systemRequestTimeout),
-      DockerClient.dockerGet(deviceEntry, "/system/df", systemRequestTimeout),
+      DockerClient.dockerGet(deviceEntry, "/info", {
+        timeout: systemRequestTimeout,
+      }),
+      DockerClient.dockerGet(deviceEntry, "/system/df", {
+        timeout: systemRequestTimeout,
+      }),
     ]);
 
     const infoParsed = JSON.parse(infoResponseBody);

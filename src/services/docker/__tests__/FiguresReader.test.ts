@@ -11,7 +11,7 @@ const CORES = 8;
 let machine: { now: number; busy: number; received: number };
 let previousFrame: object;
 let oneShotKnown: boolean;
-let calls: Array<{ path: string; timeoutMs?: number }>;
+let calls: Array<{ path: string; timeout?: number }>;
 
 const cpuFrame = () => ({
   cpu_usage: { total_usage: machine.busy * 1e6 },
@@ -44,8 +44,11 @@ const answer = (path: string, coresMeanwhile = 1): object => {
 };
 
 let docker: (path: string) => object;
-const get: DockerGet = async <T>(path: string, timeoutMs?: number) => {
-  calls.push({ path, timeoutMs });
+const get: DockerGet = async <T>(
+  path: string,
+  { timeout }: { timeout?: number } = {},
+) => {
+  calls.push({ path, timeout });
   return docker(path) as T;
 };
 let reader: FiguresReader;
@@ -75,7 +78,7 @@ describe("the processor share", () => {
       network: { rxRate: null },
     });
     expect(calls).toEqual([
-      { path: `/containers/${ID}/stats?stream=false`, timeoutMs: 15_000 },
+      { path: `/containers/${ID}/stats?stream=false`, timeout: 15_000 },
     ]);
   });
 
