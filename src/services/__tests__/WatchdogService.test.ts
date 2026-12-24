@@ -594,7 +594,7 @@ describe("a device failing at once", () => {
 });
 
 describe("the daily message", () => {
-  // 09:00:30 in Vancouver on 2025-12-23
+  // Half a minute past nine in Vancouver, on a winter day
   const NINE = Date.UTC(2025, 11, 23, 17, 0, 30);
   const DAY = 86_400_000;
 
