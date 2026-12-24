@@ -4,12 +4,13 @@
 // merged /external-apis routes.
 
 import { describe, it, expect } from "vitest";
-import ExternalProviderUsageService, {
-  __internal,
-} from "../ExternalProviderUsageService.ts";
-
-const { prettifyHostname, resolveHostProvider, hostsForProviderKey } =
-  __internal;
+import ExternalProviderUsageService from "../ExternalProviderUsageService.ts";
+import {
+  hostsForProviderKey,
+  prettifyHostname,
+  resolveHostProvider,
+  resolveLlmProvider,
+} from "../external-usage/ProviderCatalog.ts";
 
 describe("prettifyHostname", () => {
   it("strips prefixes and TLD noise", () => {
@@ -35,6 +36,16 @@ describe("resolveHostProvider", () => {
       "api.spotify.com",
     );
     expect(resolveHostProvider("oauth.reddit.com").key).toBe("reddit.com");
+  });
+
+  it("names Google's hosts as Cloud Monitoring's rows are named", () => {
+    expect(resolveHostProvider("pollen.googleapis.com")).toMatchObject({
+      key: "pollen.googleapis.com",
+      displayName: "Pollen API",
+    });
+    expect(resolveHostProvider("maps.googleapis.com").displayName).toBe(
+      "Google Maps APIs",
+    );
   });
 
   it("falls back to a prettified hostname card for unknown hosts", () => {
@@ -90,8 +101,6 @@ describe("identifier validation", () => {
 });
 
 describe("resolveLlmProvider", () => {
-  const { resolveLlmProvider } = __internal;
-
   it("uses curated metadata for known providers", () => {
     expect(resolveLlmProvider("openai").displayName).toBe("OpenAI API");
   });

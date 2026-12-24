@@ -21,8 +21,10 @@ src/
 ```
 
 - **Registry** comes from vault at boot, is re-fetched every 5 minutes (any change to projects, infrastructure or devices hot-reloads), and on `POST /services/reload`.
-- **Health**: every project and infrastructure entry is probed every 60 s. Concurrent callers share one round; a healthy service must fail two consecutive rounds to show as down.
-- **Watchdog**: a 30 s pass turns sustained health transitions and push-heartbeat silence into Discord alerts — one message per pass, however many targets changed. State is in memory; a restart re-pages still-down services after the confirm window (deliberate).
+- **Health**: every entry with an address is probed each minute, at most eight at once, and concurrent callers share one round. What an entry shows (`healthy`, `down`, `starting`, `unmonitored`, `unknown`, with a `statusReason`) is judged from its probe and its container together: a healthy service must fail two rounds to show as down, a stopped container shows at once, and an entry nothing can check (a library, a `localhost` on another machine, an address another project answers on) is `unmonitored`, never down.
+- **Watchdog**: a 30 s pass turns sustained health transitions and push-heartbeat silence into Discord alerts — one message per pass, and one for the whole device when more than half of it fails together. Its state is kept in Mongo (`portal_watchdog_state`), so a restart repeats nothing; an alert counts as given only once Discord took it, and is retried until then. Each morning one message lists what has been down for over a day. `watchdog: "off"` in the registry: still probed and shown, never alerted on.
+- **External API usage**: Google's calls are counted from Cloud Monitoring where it can be read, and from our own records (prism, tools-service) where the project holding our API keys can't; never from both. `coverage` says which sources answered.
+- **Repository insights**: no GitHub token, so one listing per owner gives every public repository's size, and languages are asked for only after a push, at most 30 an hour. The last good answer is kept in Mongo (`portal_repository_insights`).
 - **Errors** are always `{ "error": "<message>" }`. Unexpected 5xx errors answer `"Internal server error"`, and their detail stays in the log.
 
 ## API Endpoints
@@ -30,12 +32,12 @@ src/
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/` · `/health` | Service info (gated) · liveness (open: the container's health check) |
-| `GET` | `/services` | Health of all services + infrastructure (`?refresh=true` re-probes), with dependency edges and watchdog state |
+| `GET` | `/services` | Health of all services + infrastructure with the reason and the container (`?refresh=true` re-probes, at most once in 15 s), with dependency edges and watchdog state |
 | `POST` | `/services/check` | Re-probe everything (same body as `?refresh=true`) |
 | `POST` | `/services/reload` | Re-fetch the vault registry |
 | `POST` | `/services/:id/restart` · `stop` · `start` | Lifecycle action on a registry project's container |
 | `GET` / `POST` | `/services/:id/rollback-status` · `/services/:id/rollback` | Swap `:latest` ↔ `:previous` and recreate the container |
-| `GET` | `/services/sizes` · `/services/languages` · `/services/analysis` | GitHub repo size, Linguist languages, detected import/API edges |
+| `GET` | `/services/sizes` · `/services/languages` · `/services/analysis` | GitHub repo size, Linguist languages (with how many were measured), detected import/API edges |
 | `POST` | `/containers/:name/restart` · `stop` · `start` `?device=` | Lifecycle action on any container by name |
 | `GET` | `/containers/previews/:domain` | Cached screenshot of a registered client domain |
 | `GET` | `/devices` | Hosts with their services, infrastructure and live hardware specs |
@@ -47,7 +49,7 @@ src/
 | `GET` / `DELETE` | `/object-store/…` | Buckets (+ SSE stream), objects, stat, download (Range), search, delete |
 | `GET` | `/google-analytics/…` | GA4 reports per registry property |
 | `GET` | `/session-analytics/{projects,report,live,sessions,heatmap}`, `/session-analytics/sessions/:id[/replay]` | Proxy to sessions-service `/stats/*` (adds the stats secret) |
-| `GET` | `/external-apis` · `/external-apis/timeseries` | Third-party API usage (Cloud Monitoring + prism + tools-service) |
+| `GET` | `/external-apis` · `/external-apis/timeseries` | Third-party API usage (Cloud Monitoring + prism + tools-service), with each source's coverage |
 | `POST` / `GET` | `/watchdog/heartbeat/:token/:projectId[/fail]` · `/watchdog` | Healthchecks.io-compatible push heartbeat · watchdog state |
 
 ## Access
