@@ -3,7 +3,8 @@ import express from "express";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 
-vi.mock("../../config.ts", () => ({
+vi.mock("../../config.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../config.ts")>()),
   PROJECTS: {
     "api-service": { name: "API", dockerProject: "api-service", device: "nas" },
     "web-client": { name: "Web", dockerProject: "web-client", device: "nas" },
