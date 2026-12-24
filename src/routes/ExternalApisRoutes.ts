@@ -117,8 +117,7 @@ router.get("/", async (req: Request, res: Response) => {
 // Query params:
 //   ?service=places.googleapis.com  (required — service identifier)
 //   ?period=30d                     (default: 30d)
-//   ?source=cloud|local             (the card's, for a chart that stays its
-//                                    card's; default: what the summary says now)
+//   ?source=cloud|local             (keeps to the card's; default: the summary's)
 
 router.get("/timeseries", async (req: Request, res: Response) => {
   const serviceIdentifier = queryParam(req, "service");
