@@ -312,10 +312,14 @@ export interface IntegrationCategory {
 
 // ── Container Metrics ──────────────────────────────────────────
 
+/** One time bucket: averages with their peaks; counters are the last ones read. */
 export interface MetricsPoint {
+  /** When the bucket's last sample was taken. */
   t: Date;
   cpu: number;
+  cpuMax: number;
   mem: number;
+  memMax: number;
   memLimit: number;
   netRx: number;
   netTx: number;
@@ -333,5 +337,7 @@ export interface MetricsHistoryResult {
   >;
   range: string;
   since?: string;
+  /** Width of one point's time bucket. */
+  bucketMs: number;
   samples: number;
 }

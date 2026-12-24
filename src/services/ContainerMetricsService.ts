@@ -1,4 +1,5 @@
 import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
+import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import MongoWrapper from "../wrappers/MongoWrapper.ts";
 import { MONGO_DB_NAME } from "../config.ts";
 import { COLLECTIONS } from "../constants.ts";
@@ -6,20 +7,20 @@ import logger from "../utils/logger.ts";
 import type { ContainerStats, MetricsHistoryResult } from "../types.ts";
 import { DateHelpers } from "../utils/DateHelpers.ts";
 
-interface AggregateHistoryDocument {
-  _id: {
-    container: string;
-    device: string;
-  };
-  points: {
+/** One container's samples in one time bucket. */
+interface BucketDocument {
+  _id: { container: string; device: string; bucket: number };
+  cpu: number;
+  cpuMax: number;
+  mem: number;
+  memMax: number;
+  last: {
     t: Date;
-    cpu: number;
-    mem: number;
     memLimit: number;
     netRx: number;
     netTx: number;
     pids: number;
-  }[];
+  };
 }
 
 /** How often DockerStatsService persists a collector sample per device. */
@@ -129,108 +130,139 @@ export default class ContainerMetricsService {
     }
   }
 
+  /**
+   * Each container's samples over the whole range, spread over at most
+   * `limit` time buckets. A bucket nothing was sampled in has no point.
+   */
   public static async getHistory({
     container,
     device,
     range = "1h",
-    limit = 120,
+    limit = MAX_POINTS_PER_CONTAINER,
   }: {
     container?: string;
     device?: string;
     range?: string;
     limit?: number;
   } = {}): Promise<MetricsHistoryResult> {
-    const db = MongoWrapper.getDb(String(MONGO_DB_NAME));
-    if (!db) return { containers: {}, range, samples: 0 };
-
-    const metricsCollection = db.collection(COLLECTIONS.CONTAINER_METRICS);
-
     // Nothing older than the collection's TTL exists — and an absurd range
     // ("99999999d") would otherwise produce an Invalid Date.
     const rangeMs = Math.min(
       DateHelpers.parseRangeToMilliseconds(range),
       TTL_SECONDS * 1000,
     );
-    const since = new Date(Date.now() - rangeMs);
+    const bucketCount = Number.isFinite(limit)
+      ? Math.min(Math.max(1, Math.floor(limit)), MAX_POINTS_PER_CONTAINER)
+      : MAX_POINTS_PER_CONTAINER;
+    const bucketMs = Math.max(1, Math.ceil(rangeMs / bucketCount));
+    const now = Date.now();
+    const since = new Date(now - rangeMs);
 
-    const match: Record<string, unknown> = { timestamp: { $gte: since } };
+    const db = MongoWrapper.getDb(String(MONGO_DB_NAME));
+    if (!db) {
+      throw new HttpError("The stored container metrics are not there", 503);
+    }
+
+    const match: Record<string, unknown> = {
+      timestamp: { $gte: since, $lt: new Date(now) },
+    };
     if (container) match["metadata.container"] = container;
     if (device) match["metadata.device"] = device;
 
-    const bucketCount = Math.min(
-      Number.isFinite(limit)
-        ? Math.max(1, Math.floor(limit))
-        : MAX_POINTS_PER_CONTAINER,
-      MAX_POINTS_PER_CONTAINER,
-    );
-
+    let buckets: BucketDocument[];
     try {
-      // $topN keeps only the newest bucketCount samples per container while
-      // grouping, instead of sorting and accumulating the entire range into
-      // memory just to $slice most of it away (requires MongoDB 5.2+).
-      const pipeline: Record<string, unknown>[] = [
-        { $match: match },
-        {
-          $group: {
-            _id: {
-              container: "$metadata.container",
-              device: "$metadata.device",
-            },
-            points: {
-              $topN: {
-                n: bucketCount,
-                sortBy: { timestamp: -1 },
-                output: {
-                  t: "$timestamp",
-                  cpu: "$cpu",
-                  mem: "$memoryUsed",
-                  memLimit: "$memoryLimit",
-                  netRx: "$netRx",
-                  netTx: "$netTx",
-                  pids: "$pids",
-                },
-              },
+      buckets = await db
+        .collection(COLLECTIONS.CONTAINER_METRICS)
+        .aggregate<BucketDocument>(bucketPipeline(match, since, bucketMs), {
+          maxTimeMS: 15_000,
+        })
+        .toArray();
+    } catch (error: unknown) {
+      logger.error(
+        `[ContainerMetrics] Query failed: ${getErrorMessage(error)}`,
+      );
+      throw new HttpError("The stored container metrics did not answer", 502);
+    }
+
+    return {
+      containers: toSeries(buckets),
+      range,
+      since: since.toISOString(),
+      bucketMs,
+      samples: buckets.length,
+    };
+  }
+}
+
+function bucketPipeline(
+  match: Record<string, unknown>,
+  since: Date,
+  bucketMs: number,
+): Record<string, unknown>[] {
+  return [
+    { $match: match },
+    {
+      $group: {
+        _id: {
+          container: "$metadata.container",
+          device: "$metadata.device",
+          bucket: {
+            $floor: {
+              $divide: [{ $subtract: ["$timestamp", since] }, bucketMs],
             },
           },
         },
-      ];
+        cpu: { $avg: "$cpu" },
+        cpuMax: { $max: "$cpu" },
+        mem: { $avg: "$memoryUsed" },
+        memMax: { $max: "$memoryUsed" },
+        // Counters only mean something with the moment they were read at,
+        // so the point's time is the time of its last sample ($top needs
+        // MongoDB 5.2+).
+        last: {
+          $top: {
+            sortBy: { timestamp: -1 },
+            output: {
+              t: "$timestamp",
+              memLimit: "$memoryLimit",
+              netRx: "$netRx",
+              netTx: "$netTx",
+              pids: "$pids",
+            },
+          },
+        },
+      },
+    },
+    { $sort: { "_id.bucket": 1 } },
+  ];
+}
 
-      const results = await metricsCollection
-        .aggregate<AggregateHistoryDocument>(pipeline, { maxTimeMS: 15_000 })
-        .toArray();
+function roundPercent(value: number): number {
+  return Math.round(value * 100) / 100;
+}
 
-      const containers: MetricsHistoryResult["containers"] = {};
-      let totalSamples = 0;
-
-      for (const doc of results) {
-        // $topN returns newest-first; callers expect chronological order
-        doc.points.reverse();
-        containers[metricsSeriesKey(doc._id.device, doc._id.container)] = {
-          container: doc._id.container,
-          device: doc._id.device,
-          points: doc.points.map((point) => ({
-            t: point.t,
-            cpu: Math.round(point.cpu * 100) / 100,
-            mem: point.mem,
-            memLimit: point.memLimit,
-            netRx: point.netRx,
-            netTx: point.netTx,
-            pids: point.pids,
-          })),
-        };
-        totalSamples += doc.points.length;
-      }
-
-      return {
-        containers,
-        range,
-        since: since.toISOString(),
-        samples: totalSamples,
-      };
-    } catch (error: unknown) {
-      const errorMessage = getErrorMessage(error);
-      logger.error(`[ContainerMetrics] Query failed: ${errorMessage}`);
-      return { containers: {}, range, samples: 0 };
-    }
+function toSeries(
+  buckets: BucketDocument[],
+): MetricsHistoryResult["containers"] {
+  const containers: MetricsHistoryResult["containers"] = {};
+  for (const { _id, cpu, cpuMax, mem, memMax, last } of buckets) {
+    const key = metricsSeriesKey(_id.device, _id.container);
+    containers[key] ??= {
+      container: _id.container,
+      device: _id.device,
+      points: [],
+    };
+    containers[key].points.push({
+      t: last.t,
+      cpu: roundPercent(cpu),
+      cpuMax: roundPercent(cpuMax),
+      mem: Math.round(mem),
+      memMax,
+      memLimit: last.memLimit,
+      netRx: last.netRx,
+      netTx: last.netTx,
+      pids: last.pids,
+    });
   }
+  return containers;
 }
