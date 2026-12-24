@@ -8,6 +8,11 @@ const { AWAY, NAS, countCalls, docker, dockerWith, except, hangs, settle } =
 
 vi.mock("../../../config.ts", () => hosts.config);
 vi.mock("../../../wrappers/DockerClient.ts", () => hosts.dockerClientModule);
+// The real one takes as long as this machine's own disk does.
+vi.mock("../HostReader.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../HostReader.ts")>()),
+  readVolume: async () => null,
+}));
 vi.mock("../../ContainerMetricsService.ts", () => ({
   PERSIST_INTERVAL_MS: 30_000,
   default: { persistSnapshot: async () => {} },
