@@ -21,10 +21,11 @@ src/
 ```
 
 - **Registry** comes from vault at boot, is re-fetched every 5 minutes (any change to projects, infrastructure or devices hot-reloads), and on `POST /services/reload`.
-- **Health**: every entry with an address is probed each minute, at most eight at once, and concurrent callers share one round. What an entry shows (`healthy`, `down`, `starting`, `unmonitored`, `unknown`, with a `statusReason`) is judged from its probe and its container together: a healthy service must fail two rounds to show as down, a stopped container shows at once, and an entry nothing can check (a library, a `localhost` on another machine, an address another project answers on) is `unmonitored`, never down.
-- **Watchdog**: a 30 s pass turns sustained health transitions and push-heartbeat silence into Discord alerts — one message per pass, and one for the whole device when more than half of it fails together. Its state is kept in Mongo (`portal_watchdog_state`), so a restart repeats nothing; an alert counts as given only once Discord took it, and is retried until then. Each morning one message lists what has been down for over a day. `watchdog: "off"` in the registry: still probed and shown, never alerted on.
-- **External API usage**: Google's calls are counted from Cloud Monitoring where it can be read, and from our own records (prism, tools-service) for the APIs it doesn't report; never from both. `coverage` says which sources answered.
-- **Repository insights**: no GitHub token, so one listing per owner gives every public repository's size, and languages are asked for only after a push, at most 30 an hour. The last good answer is kept in Mongo (`portal_repository_insights`).
+- **Health**: each minute every entry that can be checked is probed, at most eight at once, and concurrent callers share one round. MongoDB and MinIO are asked through this service's own connections (`MONGO_URI`, `MINIO_ENDPOINT`), everything else over HTTP at its registered address. Never probed, and so `unmonitored`: an entry without an address (a library, a tool), an address that isn't a valid URL, a `localhost` on another machine, infrastructure of a type nothing here can check, and a MongoDB or MinIO whose connection isn't configured.
+- **What an entry shows** is a `status` (`healthy`, `down`, `unmonitored` or `unknown`) with a `statusReason`, judged from its probe and its container together; whether the container is still starting is in `container.health`. A healthy service must fail two rounds to show as down, a stopped container shows at once. Where another project's container holds the entry's address, its answers and failures say nothing of the entry: one with a deployment of its own is `down`, one without is `unmonitored`, and where it can't be told which of two entries is there, `unknown`. An entry with its alerts off and no container is `unmonitored` while it doesn't answer. A container list that is minutes old (`container.stale`) no longer overrides an address that answers.
+- **Watchdog**: a 30 s pass turns sustained health transitions into Discord alerts, and so do push heartbeats that report a failure or stop. What is due in a pass goes out as one batch, with one line for a whole device when more than half of it fails together, and at 09:00 America/Vancouver a daily digest lists what has been down for over a day; either is split into several posts when it is long. An alert counts as given once Discord confirmed it, and stays due until then for as long as it applies; without `WATCHDOG_DISCORD_WEBHOOK_URL` alerts only go to the log, and count as given there. The state is saved in Mongo (`portal_watchdog_state`) after each post and at shutdown, so a restart repeats nothing that was saved; while Mongo can't be read or written, alerting goes on without that memory and a restart may repeat an alert. `watchdog: "off"` in the registry: still probed and shown, never alerted on.
+- **External API usage**: Google's calls are counted by Cloud Monitoring and by our own records (prism, tools-service), which only know the host of a call. For all the APIs behind one host the source that counted more is shown, never both, and each row and chart names its `source`. Spend is what prism priced: `pricedRequests` says how many calls it covers. The summary's `coverage` says which sources and Google projects answered, and that Google's counts are partial when one refused.
+- **Repository insights** cover the registry's public GitHub repositories. Without a token GitHub answers 60 calls an hour, which `GitHubBudget` counts for all of them together. A list per owner (up to its first 1,000 repositories) gives sizes and push dates; languages are asked for only after a push, at most 30 an hour; the topology's analysis reads a repository's `package.json` and config only after a push, with the calls the other two leave, so after a first start it takes some hours to have read them all. The last good answers are kept in Mongo (`portal_repository_insights`, `portal_repository_files`).
 - **Errors** are always `{ "error": "<message>" }`. Unexpected 5xx errors answer `"Internal server error"`, and their detail stays in the log.
 
 ## API Endpoints
@@ -37,10 +38,10 @@ src/
 | `POST` | `/services/reload` | Re-fetch the vault registry |
 | `POST` | `/services/:id/restart` · `stop` · `start` | Lifecycle action on a registry project's container |
 | `GET` / `POST` | `/services/:id/rollback-status` · `/services/:id/rollback` | Swap `:latest` ↔ `:previous` and recreate the container |
-| `GET` | `/services/sizes` · `/services/languages` · `/services/analysis` | GitHub repo size, Linguist languages (with how many were measured), detected import/API edges |
+| `GET` | `/services/sizes` · `/services/languages` · `/services/analysis` | GitHub repo size, Linguist languages, detected import/API edges, each with how many projects were `measured` of the `total` |
 | `POST` | `/containers/:name/restart` · `stop` · `start` `?device=` | Lifecycle action on any container by name |
 | `GET` | `/containers/previews/:domain` | Cached screenshot of a registered client domain |
-| `GET` | `/devices` | Hosts with their services, infrastructure and live hardware specs |
+| `GET` | `/devices` | Hosts with their services and infrastructure (health as in `/services`) and live hardware specs |
 | `GET` | `/stats/containers` · `/stats/containers/history` · `/stats/containers/metrics` | Live Docker stats, 5 s ring buffer, persisted 30 s samples (7-day TTL) |
 | `GET` | `/stats/system` · `/stats/storage` | Docker disk usage · MinIO bucket totals |
 | `POST` | `/stats/invalidate` | Drop the Docker stats caches |
@@ -49,7 +50,8 @@ src/
 | `GET` / `DELETE` | `/object-store/…` | Buckets (+ SSE stream), objects, stat, download (Range), search, delete |
 | `GET` | `/google-analytics/…` | GA4 reports per registry property |
 | `GET` | `/session-analytics/{projects,report,live,sessions,heatmap}`, `/session-analytics/sessions/:id[/replay]` | Proxy to sessions-service `/stats/*` (adds the stats secret) |
-| `GET` | `/external-apis` · `/external-apis/timeseries` | Third-party API usage (Cloud Monitoring + prism + tools-service), with each source's coverage |
+| `GET` | `/external-apis` | Third-party API usage by API (Cloud Monitoring + prism + tools-service), with each source's `coverage` |
+| `GET` | `/external-apis/timeseries` | One API's daily calls (`?service=&period=`), with the `source` they were counted from |
 | `POST` / `GET` | `/watchdog/heartbeat/:token/:projectId[/fail]` · `/watchdog` | Healthchecks.io-compatible push heartbeat · watchdog state |
 
 ## Access
