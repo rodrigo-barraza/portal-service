@@ -1,7 +1,12 @@
-import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
+import {
+  getErrorMessage,
+  MILLISECONDS_PER_MINUTE,
+  MILLISECONDS_PER_SECOND,
+} from "@rodrigo-barraza/utilities-library";
 import { createGitHubClient } from "@rodrigo-barraza/utilities-library/github";
 import { GITHUB_PAT } from "../config.ts";
 import logger from "../utils/logger.ts";
+import { GitHubBudget, type GitHubPurpose } from "./GitHubBudget.ts";
 
 // Shared transport: base URL, v3 Accept header, User-Agent, optional Bearer
 // auth. requestRaw() never throws on non-2xx, so the status/rate-limit
@@ -10,6 +15,9 @@ const gitHubApiClient = createGitHubClient({
   token: GITHUB_PAT || undefined,
   userAgent: "portal-service",
 });
+
+// Until GitHub's first answer says what is really left
+const HOURLY_CALLS = GITHUB_PAT ? 5_000 : 60;
 
 /** One entry of an owner's repository list. */
 export interface GitHubRepository {
@@ -26,10 +34,19 @@ export interface GitHubContentDetails {
   [key: string]: unknown;
 }
 
+export interface OwnerRepositories {
+  repositories: GitHubRepository[];
+  /** How many calls the list took. */
+  pages: number;
+  /** False when the owner has more than were asked for. */
+  isComplete: boolean;
+}
+
 export interface GitHubFetchStats {
   requests: number;
   failures: number;
   unauthorized: number;
+  /** Refused by GitHub, or not sent because the hour's calls are spent. */
   rateLimited: number;
   notFound: number;
 }
@@ -39,11 +56,10 @@ export class GitHubClient {
   private static readonly PAGE_SIZE = 100;
   private static readonly MAXIMUM_PAGES = 10;
   /** Used where GitHub says it limits us but not until when. */
-  private static readonly RATE_LIMIT_FALLBACK_MILLISECONDS = 15 * 60_000;
+  private static readonly REFUSED_PAUSE_MILLISECONDS =
+    15 * MILLISECONDS_PER_MINUTE;
 
-  // Without a token GitHub answers 60 calls an hour, shared by everything
-  // behind the same address. Once it refuses, asking again only prolongs it.
-  private static rateLimitedUntilMs = 0;
+  private static budget = new GitHubBudget(HOURLY_CALLS);
 
   // Rolling counters since the last resetStats() — lets callers (e.g. the
   // code-analysis pipeline) distinguish "no edges found" from "GitHub was
@@ -68,105 +84,149 @@ export class GitHubClient {
     return { ...this.stats };
   }
 
-  /** Whether GitHub refused for the hour's quota and it isn't over yet. */
-  public static isRateLimited(): boolean {
-    return Date.now() < this.rateLimitedUntilMs;
+  /** How many calls may be made now for a purpose. */
+  public static allowance(purpose: GitHubPurpose): number {
+    return this.budget.allowance(purpose);
   }
 
-  /** Test hook — forgets a rate limit. */
-  public static _resetRateLimitForTests(): void {
-    this.rateLimitedUntilMs = 0;
+  /** Test hook — forgets what was spent, as a restart does. */
+  public static _resetBudgetForTests(): void {
+    this.budget = new GitHubBudget(HOURLY_CALLS);
   }
 
-  private static noteRateLimit(response: Response): void {
-    const resetsAtMs =
-      Number(response.headers.get("x-ratelimit-reset")) * 1000 || 0;
-    this.rateLimitedUntilMs =
-      resetsAtMs > Date.now()
-        ? resetsAtMs
-        : Date.now() + this.RATE_LIMIT_FALLBACK_MILLISECONDS;
-    logger.warn(
-      `[GitHubClient] Hourly quota used up, no calls until ${new Date(this.rateLimitedUntilMs).toISOString()}`,
+  /** Whether GitHub refused for how much we ask, and not for what. */
+  private static isRateLimit({ status, headers }: Response): boolean {
+    return (
+      status === 429 ||
+      (status === 403 &&
+        (headers.get("x-ratelimit-remaining") === "0" ||
+          headers.has("retry-after")))
     );
   }
 
-  public static async fetchJson<T>(
+  private static noteRateLimit({ headers }: Response): void {
+    this.stats.rateLimited++;
+    // The hour's count at zero says by itself until when; asking again
+    // after any other refusal only prolongs it.
+    if (
+      headers.get("x-ratelimit-remaining") !== "0" ||
+      !headers.get("x-ratelimit-reset")
+    ) {
+      const retryAfterMs =
+        Number(headers.get("retry-after")) * MILLISECONDS_PER_SECOND;
+      this.budget.pauseUntil(
+        Date.now() + (retryAfterMs || this.REFUSED_PAUSE_MILLISECONDS),
+      );
+    }
+    logger.warn("[GitHubClient] GitHub refuses more calls for now");
+  }
+
+  /** The answer to one call, or null when there was none or no call left for it. */
+  private static async request(
     requestPath: string,
-    timeoutMilliseconds: number = this.DEFAULT_TIMEOUT_MILLISECONDS,
-  ): Promise<T | null> {
+    purpose: GitHubPurpose,
+  ): Promise<Response | null> {
     this.stats.requests++;
-    if (this.isRateLimited()) {
+    if (!this.budget.take(purpose)) {
       this.stats.failures++;
       this.stats.rateLimited++;
       return null;
     }
 
+    let headers: Headers | null = null;
     try {
       const response = await gitHubApiClient.requestRaw(requestPath, {
-        timeoutMilliseconds,
+        timeoutMilliseconds: this.DEFAULT_TIMEOUT_MILLISECONDS,
       });
+      ({ headers } = response);
+      if (response.ok) return response;
 
-      if (!response.ok) {
-        this.stats.failures++;
-        if (response.status === 401) this.stats.unauthorized++;
-        if (response.status === 404) this.stats.notFound++;
-        const isRateLimit =
-          response.status === 429 ||
-          (response.status === 403 &&
-            response.headers.get("x-ratelimit-remaining") === "0");
-        if (isRateLimit) {
-          this.stats.rateLimited++;
-          this.noteRateLimit(response);
-        } else if (response.status === 403) {
-          this.stats.unauthorized++;
-          logger.warn(`[GitHubClient] Forbidden: ${requestPath}`);
-        }
-        return null;
-      }
-
-      return (await response.json()) as T;
-    } catch (error: unknown) {
       this.stats.failures++;
-      const errorMessage = getErrorMessage(error);
-      logger.warn(
-        `[GitHubClient] Request to ${requestPath} failed: ${errorMessage}`,
-      );
+      if (response.status === 401) this.stats.unauthorized++;
+      if (response.status === 404) this.stats.notFound++;
+      if (this.isRateLimit(response)) {
+        this.noteRateLimit(response);
+      } else if (response.status === 403) {
+        this.stats.unauthorized++;
+        logger.warn(`[GitHubClient] Forbidden: ${requestPath}`);
+      }
+      return response;
+    } catch (error: unknown) {
+      this.noteFailure(requestPath, error);
       return null;
+    } finally {
+      this.budget.settle(headers);
     }
   }
 
-  public static async fetchFile(
-    repoSlug: string,
-    filePath: string,
-  ): Promise<string | null> {
-    const fileDetails = await this.fetchJson<GitHubContentDetails>(
-      `/repos/${repoSlug}/contents/${filePath}`,
+  private static noteFailure(requestPath: string, error: unknown): void {
+    this.stats.failures++;
+    logger.warn(
+      `[GitHubClient] Request to ${requestPath} failed: ${getErrorMessage(error)}`,
     );
+  }
 
-    if (!fileDetails || !fileDetails.content) {
+  private static async fetchJson<T>(
+    requestPath: string,
+    purpose: GitHubPurpose,
+  ): Promise<T | null> {
+    const response = await this.request(requestPath, purpose);
+    if (!response?.ok) return null;
+    try {
+      return (await response.json()) as T;
+    } catch (error: unknown) {
+      this.noteFailure(requestPath, error);
       return null;
     }
-
-    return Buffer.from(fileDetails.content, "base64").toString("utf-8");
   }
 
   /**
-   * Every public repository of an owner, in one call per hundred. Null when
+   * A file's text, null inside when the repository has no such file. Null
+   * itself when GitHub didn't say, which must not read as "no such file".
+   */
+  public static async fetchFile(
+    repoSlug: string,
+    filePath: string,
+  ): Promise<{ text: string | null } | null> {
+    const response = await this.request(
+      `/repos/${repoSlug}/contents/${filePath}`,
+      "analysis",
+    );
+    if (response?.status === 404) return { text: null };
+    if (!response?.ok) return null;
+    try {
+      const { content } = (await response.json()) as GitHubContentDetails;
+      return {
+        text: content ? Buffer.from(content, "base64").toString("utf-8") : null,
+      };
+    } catch (error: unknown) {
+      this.noteFailure(filePath, error);
+      return null;
+    }
+  }
+
+  /**
+   * The public repositories of an owner, in one call per hundred. Null when
    * any page failed: a part of the list would read as repositories gone.
    */
   public static async fetchOwnerRepositories(
     owner: string,
-  ): Promise<GitHubRepository[] | null> {
+  ): Promise<OwnerRepositories | null> {
     const repositories: GitHubRepository[] = [];
     for (let page = 1; page <= this.MAXIMUM_PAGES; page++) {
       const entries = await this.fetchJson<GitHubRepository[]>(
         `/users/${owner}/repos?per_page=${this.PAGE_SIZE}&type=owner&page=${page}`,
+        "listing",
       );
       if (!Array.isArray(entries)) return null;
       repositories.push(...entries);
-      if (entries.length < this.PAGE_SIZE) break;
+      if (entries.length < this.PAGE_SIZE)
+        return { repositories, pages: page, isComplete: true };
     }
-    return repositories;
+    logger.warn(
+      `[GitHubClient] ${owner} has more repositories than the ${repositories.length} listed`,
+    );
+    return { repositories, pages: this.MAXIMUM_PAGES, isComplete: false };
   }
 
   public static async fetchRepoLanguages(
@@ -174,6 +234,7 @@ export class GitHubClient {
   ): Promise<Record<string, number> | null> {
     return this.fetchJson<Record<string, number>>(
       `/repos/${repoSlug}/languages`,
+      "languages",
     );
   }
 }
