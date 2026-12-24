@@ -259,6 +259,10 @@ export const WATCHDOG_ALERT_COOLDOWN_MS = 10 * 60_000;
 // More than half of a device's targets failing within this span is one
 // outage of the device, told in one message.
 export const WATCHDOG_DEVICE_OUTAGE_WINDOW_MS = 10 * 60_000;
+// Services take one health round more than infrastructure to be called
+// down. A confirmed alert waits this long, a round and the pass that reads
+// it, while others on its device are failing too.
+export const WATCHDOG_DEVICE_HOLD_MS = 90_000;
 // Most of a device must hold this long before it is called back with some
 // of it still down; with nothing left down it is called back at once.
 export const WATCHDOG_DEVICE_CALM_MS = 5 * 60_000;

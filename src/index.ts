@@ -236,7 +236,12 @@ function scheduleDeferredRegistryRecovery(): void {
 (async () => {
   // Connect to MongoDB
   await MongoWrapper.createClient(String(MONGO_DB_NAME), String(MONGO_URI));
-  registerCleanup(async () => MongoWrapper.closeAll());
+  // Cleanups run side by side, so the watchdog's last save has to be this
+  // one's first step.
+  registerCleanup(async () => {
+    await WatchdogService.shutdown();
+    await MongoWrapper.closeAll();
+  });
 
   // Read-only connections to sibling databases for the External APIs
   // dashboard (prism LLM request log + tools-service usage buckets).
@@ -296,6 +301,8 @@ function scheduleDeferredRegistryRecovery(): void {
 
   // Watchdog: turn the health caches + push heartbeats into Discord
   // alerts on sustained state transitions (see WatchdogService).
+  // Its saved state is read back first, ahead of any heartbeat.
+  void WatchdogService.restore();
   const watchdogTimer = setInterval(() => {
     WatchdogService.evaluate().catch((error: unknown) => {
       logger.error(`[Watchdog] Evaluation failed: ${getErrorMessage(error)}`);

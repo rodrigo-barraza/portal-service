@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { deviceOutageMembers, planAlerts } from "../WatchdogPlan.ts";
+import {
+  deviceOutageMembers,
+  planAlerts,
+  updateOutages,
+} from "../WatchdogPlan.ts";
 import {
   newState,
   observeDown,
@@ -13,6 +17,7 @@ const TIMINGS = {
   confirmDownMs: 90_000,
   alertCooldownMs: 10 * MINUTE,
   deviceOutageWindowMs: 10 * MINUTE,
+  deviceHoldMs: 90_000,
   deviceCalmMs: 5 * MINUTE,
 };
 const NAS = { id: "synology", name: "Synology NAS" };
@@ -87,7 +92,9 @@ describe("planAlerts", () => {
       onNas("b", NOW - 2 * MINUTE),
       onNas("c", NOW - 2 * MINUTE),
     ];
-    const alerts = planAlerts(states, new Map(), TIMINGS, NOW);
+    const outages = new Map();
+    updateOutages(states, outages, TIMINGS, NOW);
+    const alerts = planAlerts(states, outages, TIMINGS, NOW);
     expect(alerts).toHaveLength(1);
     expect(alerts[0].line).toContain("3 of the 3");
   });

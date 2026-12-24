@@ -3,6 +3,13 @@
 // derived from this state (WatchdogPlan) and marked in it only once they
 // were delivered, so whatever was not delivered is still due.
 
+import { MILLISECONDS_PER_MINUTE } from "@rodrigo-barraza/utilities-library";
+
+// How long what a previous process saw of a target stands, while this one
+// has not had its first look: a health round over a host that is down, or
+// a pusher's next beat, takes a minute or two.
+export const FIRST_LOOK_MS = 5 * MILLISECONDS_PER_MINUTE;
+
 export type WatchdogMode = "push" | "pull";
 export type WatchdogStatus = "pending" | "up" | "down";
 
@@ -19,6 +26,10 @@ export interface WatchdogState {
   /** The machine it runs on; null when it isn't known. */
   device: WatchdogDevice | null;
   status: WatchdogStatus;
+  /** Whether there is a reading of it now. Without one nothing is announced, neither down nor up. */
+  isObserved: boolean;
+  /** Its last check failed, but it counts as up until the next one does too. */
+  missedCheck: boolean;
   /** Last successful push heartbeat (push mode only), epoch ms. */
   lastHeartbeatAtMs: number | null;
   /** When this process began to listen for a target it only knows from the store. */
@@ -38,13 +49,19 @@ export interface WatchdogState {
   lastReason: string | null;
 }
 
-/** A device, once most of it failed together. */
+/**
+ * A device, once most of it failed together.
+ * - `pending`: its message is due but wasn't taken yet.
+ * - `open`: it was told, and the device isn't back.
+ * - `over`: kept for its cooldown.
+ */
 export interface DeviceOutage extends WatchdogDevice {
-  open: boolean;
+  phase: "pending" | "open" | "over";
   sinceMs: number;
   /** Since when at most half of the device is failing, while the outage is open. */
   calmSinceMs: number | null;
-  lastAlertAtMs: number;
+  /** Last time it was told; null when it never was. */
+  lastAlertAtMs: number | null;
 }
 
 export function newState(
@@ -53,6 +70,8 @@ export function newState(
   return {
     ...target,
     status: "pending",
+    isObserved: false,
+    missedCheck: false,
     lastHeartbeatAtMs: null,
     listeningSinceMs: null,
     unhealthySinceMs: null,
@@ -78,15 +97,63 @@ export function observeDown(
     sinceMs ?? nowMs,
   );
   state.status = "down";
+  state.isObserved = true;
+  state.missedCheck = false;
   state.lastReason = reason;
 }
 
-export function observeUp(state: WatchdogState, nowMs: number): void {
+export function observeUp(
+  state: WatchdogState,
+  nowMs: number,
+  missedCheck = false,
+): void {
   if (state.unhealthySinceMs !== null)
     state.recoveredAfterMs = nowMs - state.unhealthySinceMs;
   state.status = "up";
+  state.isObserved = true;
+  state.missedCheck = missedCheck;
   state.unhealthySinceMs = null;
   state.noticedDownAtMs = null;
+}
+
+/** Restored from the store, and this process has yet to look at it. */
+export function isAwaited(state: WatchdogState, nowMs: number): boolean {
+  return (
+    !state.isObserved &&
+    state.listeningSinceMs !== null &&
+    nowMs - state.listeningSinceMs < FIRST_LOOK_MS
+  );
+}
+
+/**
+ * There is no reading of it: its address changed, or something else answers
+ * there. A failure nobody was told of is forgotten, so that a new one has
+ * to be confirmed anew; one that was told stands until it is seen up.
+ */
+export function observeNothing(state: WatchdogState, nowMs: number): void {
+  if (isAwaited(state, nowMs)) return;
+  state.isObserved = false;
+  state.missedCheck = false;
+  if (state.alertedDown) return;
+  state.status = "pending";
+  state.unhealthySinceMs = null;
+  state.noticedDownAtMs = null;
+  state.lastReason = null;
+}
+
+/**
+ * Another way of watching knows nothing of what the last one saw. Only an
+ * outage that was told is kept, for its recovery to be told as well.
+ */
+export function switchMode(state: WatchdogState, mode: WatchdogMode): void {
+  const { alertedDown, coveredByDevice, unhealthySinceMs, lastDownAlertAtMs } =
+    state;
+  Object.assign(
+    state,
+    newState({ ...state, mode }),
+    { lastDownAlertAtMs },
+    alertedDown ? { alertedDown, coveredByDevice, unhealthySinceMs } : {},
+  );
 }
 
 /**
@@ -99,8 +166,14 @@ export function adoptState(
   nowMs: number,
 ): WatchdogState {
   if (!live || live.status === "pending")
-    return { ...saved, listeningSinceMs: nowMs };
+    return {
+      ...saved,
+      isObserved: false,
+      missedCheck: false,
+      listeningSinceMs: nowMs,
+    };
 
+  if (saved.mode !== live.mode) switchMode(saved, live.mode);
   live.lastHeartbeatAtMs ??= saved.lastHeartbeatAtMs;
   live.lastDownAlertAtMs ??= saved.lastDownAlertAtMs;
   live.alertedDown ||= saved.alertedDown;

@@ -43,6 +43,7 @@ initializeRegistry({
     { id: "bot", label: "bot", url: URL, watchdog: "push" },
     { id: "muted", label: "muted", url: URL, watchdog: "off" },
     { id: "new", label: "new", url: URL },
+    { id: "shaky", label: "shaky", url: URL },
   ],
   infrastructure: [
     { id: "mongodb", label: "mongodb", type: "database", url: URL },
@@ -69,6 +70,10 @@ describe("the watchdog's targets", () => {
       status("bot", "healthy"),
       status("muted", "down"),
       status("new", "unknown"),
+      status("shaky", "healthy", {
+        healthy: true,
+        error: "Unconfirmed failure (1/2): Timeout",
+      }),
     ];
     statuses.infrastructure = [
       status("mongodb", "down", { statusReason: "It refuses connections" }),
@@ -82,10 +87,12 @@ describe("the watchdog's targets", () => {
       ["notes", true, "NAS"],
       ["torrents", false, "NAS"],
       ["new", null, "NAS"],
+      ["shaky", true, "NAS"],
       ["infra:mongodb", false, "NAS"],
     ]);
     expect(targets[1].downSinceMs).toBe(Date.parse("2026-11-10T04:00:00Z"));
-    expect(targets[3].downSinceMs).toBeNull();
+    expect(targets[3].missedCheck).toBe(true);
+    expect(targets[4].downSinceMs).toBeNull();
     expect(WatchdogService.deps.getPushTargetIds()).toEqual([
       { id: "bot", name: "bot", device: { id: "synology", name: "NAS" } },
     ]);

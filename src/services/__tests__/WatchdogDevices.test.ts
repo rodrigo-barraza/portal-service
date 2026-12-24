@@ -1,0 +1,222 @@
+// ─── A whole machine failing at once ────────────────────────
+
+import { beforeEach, describe, expect, it } from "vitest";
+import WatchdogService from "../WatchdogService.ts";
+import {
+  memoryStore,
+  MINUTE,
+  NAS,
+  restart,
+  setup,
+  T0,
+  target,
+  type PullTarget,
+} from "./watchdogHarness.ts";
+
+beforeEach(() => {
+  WatchdogService._resetForTests();
+});
+
+describe("a device failing at once", () => {
+  function fleet(size: number, healthy: boolean): PullTarget[] {
+    return Array.from({ length: size }, (_, index) =>
+      target(`service-${index}`, healthy, { device: NAS }),
+    );
+  }
+
+  it("says it in one message naming the device, and once more when it is back", async () => {
+    const { alerts, pullTargets } = setup({ pullTargets: fleet(20, true) });
+    await WatchdogService.evaluate(T0);
+    for (const entry of pullTargets) entry.healthy = false;
+    await WatchdogService.evaluate(T0 + MINUTE);
+    await WatchdogService.evaluate(T0 + 3 * MINUTE);
+    await WatchdogService.evaluate(T0 + 4 * MINUTE);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("**Synology NAS**");
+    expect(alerts[0]).toContain("20 of the 20");
+    expect(alerts[0].split("\n")).toHaveLength(1);
+
+    for (const entry of pullTargets) entry.healthy = true;
+    await WatchdogService.evaluate(T0 + 13 * MINUTE);
+    await WatchdogService.evaluate(T0 + 14 * MINUTE);
+    expect(alerts).toHaveLength(2);
+    expect(alerts[1]).toBe("🟢 **Synology NAS** is back after 12m");
+  });
+
+  it("covers what fails a round later, waits for stragglers, and names those that stay down", async () => {
+    const { alerts, pullTargets } = setup({ pullTargets: fleet(10, true) });
+    await WatchdogService.evaluate(T0);
+    for (const entry of pullTargets.slice(0, 8)) entry.healthy = false;
+    await WatchdogService.evaluate(T0 + MINUTE);
+    await WatchdogService.evaluate(T0 + 3 * MINUTE);
+    pullTargets[9].healthy = false;
+    await WatchdogService.evaluate(T0 + 4 * MINUTE);
+    await WatchdogService.evaluate(T0 + 8 * MINUTE);
+    expect(alerts).toHaveLength(1);
+
+    for (const entry of pullTargets.slice(0, 9)) entry.healthy = true;
+    await WatchdogService.evaluate(T0 + 9 * MINUTE);
+    expect(alerts).toHaveLength(1);
+    await WatchdogService.evaluate(T0 + 15 * MINUTE);
+    expect(alerts).toHaveLength(2);
+    expect(alerts[1]).toContain("Still down: service-9");
+
+    pullTargets[9].healthy = true;
+    await WatchdogService.evaluate(T0 + 20 * MINUTE);
+    expect(alerts[2]).toContain("**service-9** recovered");
+  });
+
+  it("stays quiet across a restart in the middle of it", async () => {
+    const { store } = memoryStore();
+    const pullTargets = fleet(6, false);
+    setup({ pullTargets, store });
+    await WatchdogService.evaluate(T0);
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+
+    const { alerts } = restart({ pullTargets, store });
+    await WatchdogService.evaluate(T0 + 20 * MINUTE);
+    expect(alerts).toEqual([]);
+    expect(WatchdogService.getOpenOutages()).toHaveLength(1);
+    for (const entry of pullTargets) entry.healthy = true;
+    await WatchdogService.evaluate(T0 + 21 * MINUTE);
+    expect(alerts).toEqual(["🟢 **Synology NAS** is back after 21m"]);
+  });
+
+  it("tries the device's message again when the webhook refused it", async () => {
+    const { alerts, webhook } = setup({ pullTargets: fleet(6, false) });
+    webhook.refuses = true;
+    await WatchdogService.evaluate(T0);
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+    webhook.refuses = false;
+    await WatchdogService.evaluate(T0 + 3 * MINUTE);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("Synology NAS");
+  });
+
+  it("is still one message when the webhook refuses for longer than the window", async () => {
+    const { alerts, webhook, pullTargets } = setup({
+      pullTargets: fleet(6, true),
+    });
+    await WatchdogService.evaluate(T0);
+    for (const entry of pullTargets) entry.healthy = false;
+    webhook.refuses = true;
+    for (let minute = 1; minute <= 14; minute++)
+      await WatchdogService.evaluate(T0 + minute * MINUTE);
+    webhook.refuses = false;
+    await WatchdogService.evaluate(T0 + 15 * MINUTE);
+    await WatchdogService.evaluate(T0 + 16 * MINUTE);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("6 of the 6");
+    expect(alerts[0].split("\n")).toHaveLength(1);
+  });
+
+  it("keeps a message that is still due across a restart", async () => {
+    const { store } = memoryStore();
+    const pullTargets = fleet(6, false);
+    const before = setup({ pullTargets, store });
+    before.webhook.refuses = true;
+    await WatchdogService.evaluate(T0);
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+
+    const { alerts } = restart({ pullTargets, store });
+    // The first round after the start is through half of them
+    for (const entry of pullTargets.slice(2)) entry.healthy = null;
+    await WatchdogService.evaluate(T0 + 20 * MINUTE);
+    expect(alerts).toEqual([]);
+    for (const entry of pullTargets) entry.healthy = false;
+    await WatchdogService.evaluate(T0 + 20.5 * MINUTE);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("6 of the 6");
+  });
+
+  it("drops the message when the device recovered before anyone took it", async () => {
+    const { alerts, webhook, pullTargets } = setup({
+      pullTargets: fleet(6, false),
+    });
+    webhook.refuses = true;
+    await WatchdogService.evaluate(T0);
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+    webhook.refuses = false;
+    for (const entry of pullTargets.slice(1)) entry.healthy = true;
+    await WatchdogService.evaluate(T0 + 3 * MINUTE);
+    expect(alerts).toEqual([
+      "🔴 **service-0** is DOWN — It refuses connections",
+    ]);
+  });
+
+  it("waits with a database's alert for the services that need one round more", async () => {
+    const database = target("infra:mongodb", true, {
+      kind: "infrastructure",
+      device: NAS,
+    });
+    const services = fleet(2, true);
+    const { alerts } = setup({ pullTargets: [database, ...services] });
+    const HALF = MINUTE / 2;
+    await WatchdogService.evaluate(T0);
+    // First failed round: the database is down, the services get a second try
+    database.healthy = false;
+    for (const entry of services) entry.missedCheck = true;
+    await WatchdogService.evaluate(T0 + HALF);
+    await WatchdogService.evaluate(T0 + 2 * HALF);
+    // Second failed round, slow because everything times out
+    await WatchdogService.evaluate(T0 + 3 * HALF);
+    for (const entry of services) {
+      entry.healthy = false;
+      entry.missedCheck = false;
+    }
+    for (let pass = 4; pass <= 10; pass++)
+      await WatchdogService.evaluate(T0 + pass * HALF);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("3 of the 3");
+  });
+
+  it("holds an alert no longer than that when the others don't follow", async () => {
+    const { alerts, pullTargets } = setup({ pullTargets: fleet(4, true) });
+    await WatchdogService.evaluate(T0);
+    pullTargets[0].healthy = false;
+    // One that flickers forever, never down for good
+    pullTargets[1].missedCheck = true;
+    await WatchdogService.evaluate(T0 + MINUTE);
+    await WatchdogService.evaluate(T0 + 3 * MINUTE);
+    expect(alerts).toEqual([]);
+    await WatchdogService.evaluate(T0 + 4 * MINUTE);
+    expect(alerts).toEqual(["🔴 **service-0** is DOWN — health check failing"]);
+  });
+
+  it("stays quiet about all of a device that fails again right after it was told", async () => {
+    const { alerts, pullTargets } = setup({ pullTargets: fleet(6, true) });
+    await WatchdogService.evaluate(T0);
+    for (const entry of pullTargets.slice(0, 4)) entry.healthy = false;
+    await WatchdogService.evaluate(T0 + MINUTE);
+    await WatchdogService.evaluate(T0 + 3 * MINUTE);
+    for (const entry of pullTargets) entry.healthy = true;
+    await WatchdogService.evaluate(T0 + 4 * MINUTE);
+    expect(alerts).toHaveLength(2);
+
+    // All six this time, two of them never told of on their own
+    for (const entry of pullTargets) entry.healthy = false;
+    await WatchdogService.evaluate(T0 + 5 * MINUTE);
+    await WatchdogService.evaluate(T0 + 8 * MINUTE);
+    expect(alerts).toHaveLength(2);
+    await WatchdogService.evaluate(T0 + 14 * MINUTE);
+    expect(alerts).toHaveLength(3);
+    expect(alerts[2]).toContain("6 of the 6");
+  });
+
+  it("counts a device that fails while a pusher on it has yet to beat", async () => {
+    const { store } = memoryStore();
+    const pushTargets = [{ id: "lupos-bot", name: "Lupos Bot", device: NAS }];
+    const pullTargets = fleet(4, true);
+    setup({ pushTargets, pullTargets, store });
+    WatchdogService.recordHeartbeat("lupos-bot", { nowMs: T0 });
+    await WatchdogService.evaluate(T0);
+
+    // The machine started over, and its services don't come up
+    const { alerts } = restart({ pushTargets, pullTargets, store });
+    for (const entry of pullTargets) entry.healthy = false;
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+    await WatchdogService.evaluate(T0 + 4 * MINUTE);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("4 of the 5");
+  });
+});

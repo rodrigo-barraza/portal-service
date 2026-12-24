@@ -9,10 +9,11 @@ import {
   downLine,
   recoveredLine,
 } from "./WatchdogMessages.ts";
-import type {
-  DeviceOutage,
-  WatchdogDevice,
-  WatchdogState,
+import {
+  isAwaited,
+  type DeviceOutage,
+  type WatchdogDevice,
+  type WatchdogState,
 } from "./WatchdogState.ts";
 
 export interface AlertTimings {
@@ -22,6 +23,8 @@ export interface AlertTimings {
   alertCooldownMs: number;
   /** Failures noticed within this span count as one outage of their device. */
   deviceOutageWindowMs: number;
+  /** How long an alert may wait for the rest of its device to be confirmed too. */
+  deviceHoldMs: number;
   /** How long most of a device must hold before it is called back. */
   deviceCalmMs: number;
 }
@@ -32,37 +35,62 @@ export interface Alert {
   delivered: (nowMs: number) => void;
 }
 
+/** From when a failure counts, or null when none is being observed. */
+function confirmedAtMs(
+  state: WatchdogState,
+  timings: AlertTimings,
+): number | null {
+  if (
+    !state.isObserved ||
+    state.status !== "down" ||
+    state.noticedDownAtMs === null
+  )
+    return null;
+  // Heartbeat silence already outlasted its grace, and a /fail report is a
+  // confirmed problem by itself.
+  return state.mode === "push"
+    ? state.noticedDownAtMs
+    : state.noticedDownAtMs + timings.confirmDownMs;
+}
+
 function isConfirmed(
   state: WatchdogState,
   timings: AlertTimings,
   nowMs: number,
 ): boolean {
-  if (state.status !== "down" || state.noticedDownAtMs === null) return false;
-  // Heartbeat silence already outlasted its grace, and a /fail report is a
-  // confirmed problem by itself.
+  const atMs = confirmedAtMs(state, timings);
+  return atMs !== null && nowMs >= atMs;
+}
+
+/** Its status is a reading, this process's or, right after a start, the saved one. */
+function isKnown(state: WatchdogState, nowMs: number): boolean {
   return (
-    state.mode === "push" ||
-    nowMs - state.noticedDownAtMs >= timings.confirmDownMs
+    state.status !== "pending" && (state.isObserved || isAwaited(state, nowMs))
   );
+}
+
+function watchedOn(onDevice: WatchdogState[], nowMs: number): WatchdogState[] {
+  return onDevice.filter((state) => isKnown(state, nowMs));
 }
 
 /**
  * The failures that together are an outage of their device: more than half
- * of what is watched on it, noticed within one window. Null otherwise. The
- * window is wider than one pass because services take one more health round
- * than infrastructure to be called down. A single failure is never a
- * device's outage, even on a device with one target.
+ * of what is watched on it, all noticed since `sinceMs`, by default within
+ * one window. Null otherwise. The window is wider than one pass because
+ * services take one more health round than infrastructure to be called down.
+ * A single failure is never a device's outage, even on a device with one
+ * target.
  */
 export function deviceOutageMembers(
   onDevice: WatchdogState[],
   timings: AlertTimings,
   nowMs: number,
+  sinceMs: number = nowMs - timings.deviceOutageWindowMs,
 ): WatchdogState[] | null {
-  const watched = onDevice.filter((state) => state.status !== "pending");
+  const watched = watchedOn(onDevice, nowMs);
   const together = watched.filter(
     (state) =>
-      isConfirmed(state, timings, nowMs) &&
-      nowMs - state.noticedDownAtMs! <= timings.deviceOutageWindowMs,
+      isConfirmed(state, timings, nowMs) && state.noticedDownAtMs! >= sinceMs,
   );
   return together.length >= 2 && together.length * 2 > watched.length
     ? together
@@ -93,7 +121,11 @@ function absorbIntoOutage(
   onDevice: WatchdogState[],
   nowMs: number,
 ): void {
-  for (const state of onDevice) {
+  const watched = watchedOn(onDevice, nowMs);
+  if (watched.length === 0) return;
+
+  for (const state of watched) {
+    if (!state.isObserved) continue;
     if (state.status === "down" && !state.alertedDown) {
       state.alertedDown = true;
       state.coveredByDevice = true;
@@ -104,22 +136,74 @@ function absorbIntoOutage(
     }
   }
 
-  const watched = onDevice.filter((state) => state.status !== "pending");
   const failing = watched.filter((state) => state.status === "down");
   outage.calmSinceMs =
     failing.length * 2 > watched.length ? null : (outage.calmSinceMs ?? nowMs);
 }
 
-/** Fold what changed on a device into its open outage: no message is due for any of it. */
-export function absorbIntoOutages(
+/**
+ * Bring each device's outage up to date before planning. One that begins is
+ * pending from then on, however long the webhook refuses it: measured from
+ * each try, its failures would grow too old to count as one outage. One
+ * that is open takes in what changes on its device, which needs no message.
+ */
+export function updateOutages(
   states: WatchdogState[],
   outages: Map<string, DeviceOutage>,
+  timings: AlertTimings,
   nowMs: number,
 ): void {
   for (const { device, onDevice } of groupByDevice(states).values()) {
     const outage = outages.get(device.id);
-    if (outage?.open) absorbIntoOutage(outage, onDevice, nowMs);
+    if (outage?.phase === "open") {
+      absorbIntoOutage(outage, onDevice, nowMs);
+      continue;
+    }
+
+    const isPending = outage?.phase === "pending";
+    const members = deviceOutageMembers(
+      onDevice,
+      timings,
+      nowMs,
+      isPending ? outage.sinceMs : undefined,
+    );
+    if (isPending) {
+      // One that was saved stands until all that failed was looked at again
+      const isUndecided = onDevice.some(
+        (state) => state.status === "down" && isAwaited(state, nowMs),
+      );
+      if (!members && !isUndecided) outage.phase = "over";
+    } else if (members?.some((state) => !state.alertedDown)) {
+      outages.set(device.id, {
+        ...device,
+        phase: "pending",
+        sinceMs: Math.min(...members.map((state) => state.noticedDownAtMs!)),
+        calmSinceMs: null,
+        lastAlertAtMs: outage?.lastAlertAtMs ?? null,
+      });
+    }
   }
+}
+
+/**
+ * Whether a target's alert waits: others on its device are failing too but
+ * aren't confirmed yet, and one message may soon speak for all of them.
+ */
+function isHeld(
+  state: WatchdogState,
+  onDevice: WatchdogState[],
+  timings: AlertTimings,
+  nowMs: number,
+): boolean {
+  const dueAtMs = confirmedAtMs(state, timings);
+  if (dueAtMs === null || nowMs >= dueAtMs + timings.deviceHoldMs) return false;
+  return onDevice.some(
+    (other) =>
+      other.missedCheck ||
+      (other.status === "down" &&
+        !other.alertedDown &&
+        !isConfirmed(other, timings, nowMs)),
+  );
 }
 
 function planDeviceBack(
@@ -128,7 +212,9 @@ function planDeviceBack(
   timings: AlertTimings,
   nowMs: number,
 ): Alert | null {
-  const stillDown = onDevice.filter((state) => state.coveredByDevice);
+  const stillDown = onDevice.filter(
+    (state) => state.coveredByDevice && isKnown(state, nowMs),
+  );
   // A machine coming back brings its containers up over a few minutes;
   // waiting for them keeps the message from listing half of them as down.
   const isBack =
@@ -140,32 +226,23 @@ function planDeviceBack(
   return {
     line: deviceBackLine(outage, stillDown, nowMs),
     delivered: () => {
-      outage.open = false;
+      outage.phase = "over";
       // The message named them as still down, so each now gets its own recovery.
-      for (const state of stillDown) state.coveredByDevice = false;
+      for (const state of onDevice) state.coveredByDevice = false;
     },
   };
 }
 
 function planDeviceDown(
-  device: WatchdogDevice,
-  onDevice: WatchdogState[],
+  outage: DeviceOutage,
   members: WatchdogState[],
-  outages: Map<string, DeviceOutage>,
+  watched: number,
 ): Alert {
-  const watched = onDevice.filter((state) => state.status !== "pending");
   return {
-    line: deviceDownLine(device.name, members, watched.length),
+    line: deviceDownLine(outage.name, members, watched),
     delivered: (nowMs) => {
-      outages.set(device.id, {
-        ...device,
-        open: true,
-        sinceMs: Math.min(
-          ...members.map((state) => state.noticedDownAtMs ?? nowMs),
-        ),
-        calmSinceMs: null,
-        lastAlertAtMs: nowMs,
-      });
+      outage.phase = "open";
+      outage.lastAlertAtMs = nowMs;
       for (const state of members) {
         state.alertedDown = true;
         state.coveredByDevice = true;
@@ -180,6 +257,7 @@ function planTarget(
   timings: AlertTimings,
   nowMs: number,
 ): Alert | null {
+  if (!state.isObserved) return null;
   if (state.status === "up" && state.alertedDown) {
     return {
       line: recoveredLine(state),
@@ -216,19 +294,36 @@ export function planAlerts(
 
   for (const { device, onDevice } of groupByDevice(states).values()) {
     const outage = outages.get(device.id);
-    if (outage?.open) {
+    if (outage?.phase === "open") {
       const back = planDeviceBack(outage, onDevice, timings, nowMs);
       if (back) alerts.push(back);
-      continue;
+    } else if (outage?.phase === "pending") {
+      // Its message speaks for them, also while its cooldown holds it back
+      for (const state of onDevice) {
+        if (
+          state.status === "down" &&
+          (state.noticedDownAtMs ?? 0) >= outage.sinceMs
+        )
+          spokenFor.add(state);
+      }
+      const inCooldown =
+        outage.lastAlertAtMs !== null &&
+        nowMs - outage.lastAlertAtMs < timings.alertCooldownMs;
+      const members = deviceOutageMembers(
+        onDevice,
+        timings,
+        nowMs,
+        outage.sinceMs,
+      );
+      if (members && !inCooldown)
+        alerts.push(
+          planDeviceDown(outage, members, watchedOn(onDevice, nowMs).length),
+        );
+    } else {
+      for (const state of onDevice) {
+        if (isHeld(state, onDevice, timings, nowMs)) spokenFor.add(state);
+      }
     }
-
-    const inCooldown =
-      outage !== undefined &&
-      nowMs - outage.lastAlertAtMs < timings.alertCooldownMs;
-    const members = deviceOutageMembers(onDevice, timings, nowMs);
-    if (!members || inCooldown) continue;
-    alerts.push(planDeviceDown(device, onDevice, members, outages));
-    for (const state of members) spokenFor.add(state);
   }
 
   for (const state of states) {

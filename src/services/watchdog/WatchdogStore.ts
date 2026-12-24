@@ -5,12 +5,13 @@
 import MongoWrapper from "../../wrappers/MongoWrapper.ts";
 import { MONGO_DB_NAME } from "../../config.ts";
 import { COLLECTIONS } from "../../constants.ts";
+import type { DailyProgress } from "./DailyReport.ts";
 import type { DeviceOutage, WatchdogState } from "./WatchdogState.ts";
 
 export type WatchdogRecord =
   | { _id: string; type: "target"; state: WatchdogState }
   | { _id: string; type: "device"; outage: DeviceOutage }
-  | { _id: string; type: "daily"; lastDay: string };
+  | { _id: string; type: "daily"; progress: DailyProgress };
 
 export interface WatchdogStore {
   load: () => Promise<WatchdogRecord[]>;
@@ -51,11 +52,14 @@ export const mongoWatchdogStore: WatchdogStore = {
   },
 };
 
-/** The state as records. A heartbeat's time is kept to ten minutes: it is one write a minute otherwise. */
+/**
+ * The state as records, without what only this process can know. A
+ * heartbeat's time is kept to ten minutes: it is one write a minute otherwise.
+ */
 export function toRecords(
   states: Iterable<WatchdogState>,
   outages: Iterable<DeviceOutage>,
-  lastDailyDay: string | null,
+  daily: DailyProgress,
 ): WatchdogRecord[] {
   const HEARTBEAT_PRECISION_MS = 10 * 60_000;
   const records: WatchdogRecord[] = [];
@@ -65,6 +69,8 @@ export function toRecords(
       type: "target",
       state: {
         ...state,
+        isObserved: false,
+        missedCheck: false,
         listeningSinceMs: null,
         lastHeartbeatAtMs:
           state.lastHeartbeatAtMs === null
@@ -76,11 +82,7 @@ export function toRecords(
   }
   for (const outage of outages)
     records.push({ _id: `device:${outage.id}`, type: "device", outage });
-  if (lastDailyDay)
-    records.push({
-      _id: "daily-message",
-      type: "daily",
-      lastDay: lastDailyDay,
-    });
+  if (daily.lastDay || daily.report)
+    records.push({ _id: "daily-message", type: "daily", progress: daily });
   return records;
 }

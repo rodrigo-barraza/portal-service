@@ -24,48 +24,46 @@
 // into Discord's rate limit (5 per 2s) in a host-wide outage. When most of
 // a device fails together, one message speaks for the device.
 //
-// The state is kept in Mongo, so a restart neither repeats alerts nor
-// restarts the clock of an outage. Losing Mongo costs only that memory:
-// alerting goes on from what this process sees.
+// The state is kept in Mongo and saved after each message, so a restart
+// neither repeats alerts nor restarts the clock of an outage. Losing Mongo
+// costs only that memory: alerting goes on from what this process sees.
+//
+// Heartbeats and passes go through one queue: each reads the saved state
+// back first if nobody has yet, and none sees another half done.
 //
 // The watchdog itself has the usual blind spot: it can't report its own
 // host going down — that needs a watcher outside the NAS.
 // ============================================================
 
-import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
-import ServiceRegistryService from "./ServiceRegistryService.ts";
-import InfrastructureRegistryService from "./InfrastructureRegistryService.ts";
 import {
-  DEVICES,
-  INFRASTRUCTURE,
+  getErrorMessage,
+  withTimeoutFallback,
+} from "@rodrigo-barraza/utilities-library";
+import {
   PROJECTS,
-  WATCHDOG_DISCORD_WEBHOOK_URL,
   WATCHDOG_PUSH_GRACE_MS,
   WATCHDOG_CONFIRM_DOWN_MS,
   WATCHDOG_ALERT_COOLDOWN_MS,
   WATCHDOG_DEVICE_CALM_MS,
+  WATCHDOG_DEVICE_HOLD_MS,
   WATCHDOG_DEVICE_OUTAGE_WINDOW_MS,
 } from "../config.ts";
-import type { HealthVerdict } from "../types.ts";
 import logger from "../utils/logger.ts";
+import { newDailyProgress, sendDailyReport } from "./watchdog/DailyReport.ts";
+import { formatDuration, packLines } from "./watchdog/WatchdogMessages.ts";
 import {
-  dailyMessageDue,
-  formatDuration,
-  packLines,
-  stillDownLines,
-} from "./watchdog/WatchdogMessages.ts";
-import {
-  absorbIntoOutages,
   planAlerts,
+  updateOutages,
   type AlertTimings,
 } from "./watchdog/WatchdogPlan.ts";
 import {
   adoptState,
   newState,
   observeDown,
+  observeNothing,
   observeUp,
+  switchMode,
   type DeviceOutage,
-  type WatchdogDevice,
   type WatchdogState,
 } from "./watchdog/WatchdogState.ts";
 import {
@@ -73,25 +71,17 @@ import {
   toRecords,
   type WatchdogStore,
 } from "./watchdog/WatchdogStore.ts";
+import {
+  readPullTargets,
+  readPushTargets,
+  type ObservedTarget,
+  type PushTarget,
+} from "./watchdog/WatchdogTargets.ts";
+import { sendToDiscord } from "./watchdog/WatchdogWebhook.ts";
 
-/** One target's observed health for an evaluation pass. */
-export interface ObservedTarget {
-  id: string;
-  name: string;
-  kind: "service" | "infrastructure";
-  device: WatchdogDevice | null;
-  /** null = not yet checked (stays pending). */
-  healthy: boolean | null;
-  reason: string | null;
-  /** When it really went down, where its container says so. */
-  downSinceMs?: number | null;
-}
-
-export interface PushTarget {
-  id: string;
-  name: string;
-  device: WatchdogDevice | null;
-}
+// The process is gone five seconds after it was told to stop; what is left
+// of them after this wait is for the save.
+const SHUTDOWN_DRAIN_MS = 2_500;
 
 /**
  * Injectable dependencies so the state machine is unit-testable without
@@ -109,107 +99,34 @@ export interface WatchdogDeps extends AlertTimings {
 
 const states = new Map<string, WatchdogState>();
 const outages = new Map<string, DeviceOutage>();
-let lastDailyDay: string | null = null;
+let daily = newDailyProgress();
 
-let isRestored = false;
+/** When the saved states were read back; null until they were. */
+let restoredAtMs: number | null = null;
 /** Record id → its last saved JSON, so a pass writes only what changed. */
 const savedRecords = new Map<string, string>();
 
 let evaluation: Promise<void> | null = null;
-let deliveries: Promise<void> = Promise.resolve();
+let queue: Promise<void> = Promise.resolve();
 
-function deviceOf(deviceId: string | undefined): WatchdogDevice | null {
-  if (!deviceId) return null;
-  return { id: deviceId, name: DEVICES[deviceId]?.name ?? deviceId };
-}
-
-function toHealthy(status: HealthVerdict["status"]): boolean | null {
-  return status === "unknown" ? null : status === "healthy";
-}
-
-function stoppedSinceMs({ container }: HealthVerdict): number | null {
-  if (container?.state !== "exited" || !container.finishedAt) return null;
-  const finishedAtMs = Date.parse(container.finishedAt);
-  // Docker's "never" is the year 1
-  return finishedAtMs > 0 ? finishedAtMs : null;
-}
-
-function defaultGetPullTargets(): ObservedTarget[] {
-  const services = ServiceRegistryService.list()
-    .filter((status) => {
-      const project = PROJECTS[status.id];
-      // Push targets alert via heartbeat staleness; "off" opts out.
-      return (
-        status.status !== "unmonitored" &&
-        project?.watchdog !== "push" &&
-        project?.watchdog !== "off"
-      );
-    })
-    .map((status) => ({
-      id: status.id,
-      name: status.name,
-      kind: "service" as const,
-      device: deviceOf(PROJECTS[status.id]?.device),
-      healthy: toHealthy(status.status),
-      reason: status.statusReason,
-      downSinceMs: stoppedSinceMs(status),
-    }));
-
-  const infrastructure = InfrastructureRegistryService.list()
-    .filter(
-      (status) =>
-        status.status !== "unmonitored" &&
-        INFRASTRUCTURE[status.id]?.watchdog !== "off",
-    )
-    .map((status) => ({
-      id: `infra:${status.id}`,
-      name: status.name,
-      kind: "infrastructure" as const,
-      device: deviceOf(INFRASTRUCTURE[status.id]?.device),
-      healthy: toHealthy(status.status),
-      reason: status.statusReason,
-      downSinceMs: stoppedSinceMs(status),
-    }));
-
-  return [...services, ...infrastructure];
-}
-
-function defaultGetPushTargetIds(): PushTarget[] {
-  return Object.entries(PROJECTS)
-    .filter(([, project]) => project.watchdog === "push")
-    .map(([id, project]) => ({
-      id,
-      name: project.name,
-      device: deviceOf(project.device),
-    }));
-}
-
-async function defaultSendAlert(message: string): Promise<void> {
-  if (!WATCHDOG_DISCORD_WEBHOOK_URL) {
-    logger.warn(`[Watchdog] (no webhook configured) ${message}`);
-    return;
-  }
-  const response = await fetch(WATCHDOG_DISCORD_WEBHOOK_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content: message }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) {
-    throw new Error(`webhook HTTP ${response.status}`);
-  }
+/** Run a task once every earlier one has ended, however it ended. */
+function enqueue(task: () => Promise<void>): Promise<void> {
+  const run = queue.then(task);
+  queue = run.catch(() => {});
+  return run;
 }
 
 const defaultDeps: WatchdogDeps = {
   isRegistryLoaded: () => Object.keys(PROJECTS).length > 0,
-  getPullTargets: defaultGetPullTargets,
-  getPushTargetIds: defaultGetPushTargetIds,
-  sendAlert: defaultSendAlert,
+  getPullTargets: readPullTargets,
+  getPushTargetIds: readPushTargets,
+  sendAlert: (message) => sendToDiscord(message),
   store: mongoWatchdogStore,
   pushGraceMs: WATCHDOG_PUSH_GRACE_MS,
   confirmDownMs: WATCHDOG_CONFIRM_DOWN_MS,
   alertCooldownMs: WATCHDOG_ALERT_COOLDOWN_MS,
   deviceOutageWindowMs: WATCHDOG_DEVICE_OUTAGE_WINDOW_MS,
+  deviceHoldMs: WATCHDOG_DEVICE_HOLD_MS,
   deviceCalmMs: WATCHDOG_DEVICE_CALM_MS,
 };
 
@@ -221,8 +138,8 @@ function ensureState(
     state = newState(target);
     states.set(target.id, state);
   }
+  if (state.mode !== target.mode) switchMode(state, target.mode);
   state.name = target.name;
-  state.mode = target.mode;
   state.device = target.device;
   return state;
 }
@@ -247,17 +164,21 @@ export default class WatchdogService {
     if (!target) return false;
 
     const nowMs = options.nowMs ?? Date.now();
-    const state = ensureState({ ...target, kind: "service", mode: "push" });
-    // A /fail is still a sign of life, so the silence starts over
-    state.lastHeartbeatAtMs = nowMs;
-    if (options.failed) {
-      observeDown(state, nowMs, options.reason || "explicit failure report");
-    } else {
-      observeUp(state, nowMs);
-      state.lastReason = options.reason || null;
-    }
-    WatchdogService._deliverDue(nowMs).catch((error: unknown) => {
-      logger.error(`[Watchdog] Delivery failed: ${getErrorMessage(error)}`);
+    enqueue(async () => {
+      await WatchdogService._restore(nowMs);
+      const state = ensureState({ ...target, kind: "service", mode: "push" });
+      // A /fail is still a sign of life, so the silence starts over
+      state.lastHeartbeatAtMs = nowMs;
+      if (options.failed) {
+        observeDown(state, nowMs, options.reason || "explicit failure report");
+      } else {
+        observeUp(state, nowMs);
+        state.lastReason = options.reason || null;
+      }
+      await WatchdogService._deliverDue(nowMs);
+      await WatchdogService._persist();
+    }).catch((error: unknown) => {
+      logger.error(`[Watchdog] Heartbeat failed: ${getErrorMessage(error)}`);
     });
     return true;
   }
@@ -267,8 +188,10 @@ export default class WatchdogService {
    * send what is due. Called on a 30s interval; a pass still waiting on a
    * slow webhook or store is joined, not doubled.
    */
-  public static evaluate(nowMs: number = Date.now()): Promise<void> {
-    evaluation ??= WatchdogService._evaluate(nowMs).finally(() => {
+  public static evaluate(atMs?: number): Promise<void> {
+    evaluation ??= enqueue(() =>
+      WatchdogService._evaluate(atMs ?? Date.now()),
+    ).finally(() => {
       evaluation = null;
     });
     return evaluation;
@@ -277,9 +200,23 @@ export default class WatchdogService {
   private static async _evaluate(nowMs: number): Promise<void> {
     if (!WatchdogService.deps.isRegistryLoaded()) return;
     await WatchdogService._restore(nowMs);
-    const observedIds = WatchdogService._observe(nowMs);
+    WatchdogService._observe(nowMs);
     await WatchdogService._deliverDue(nowMs);
-    await WatchdogService._sendDailyMessage(nowMs, observedIds);
+    await WatchdogService._sendDailyReport(nowMs);
+    await WatchdogService._persist();
+  }
+
+  /** Read the saved states back at the start, before the first pass is due. */
+  public static restore(): Promise<void> {
+    return enqueue(() => WatchdogService._restore(Date.now()));
+  }
+
+  /**
+   * Finish what is under way and save. Call before Mongo closes; a webhook
+   * that takes too long is left behind, its message due again next start.
+   */
+  public static async shutdown(): Promise<void> {
+    await withTimeoutFallback(queue, SHUTDOWN_DRAIN_MS);
     await WatchdogService._persist();
   }
 
@@ -292,14 +229,14 @@ export default class WatchdogService {
     return states.get(id) || null;
   }
 
-  /** Devices most of which failed together and that are not back yet. */
+  /** Devices most of which failed together and that are not back yet, told or not. */
   public static getOpenOutages(): DeviceOutage[] {
-    return [...outages.values()].filter((outage) => outage.open);
+    return [...outages.values()].filter((outage) => outage.phase !== "over");
   }
 
-  /** Resolves when every message due so far was sent or refused. */
+  /** Resolves when every heartbeat and pass so far was dealt with. */
   public static settled(): Promise<void> {
-    return deliveries;
+    return queue;
   }
 
   /** Test hook — forgets everything, as a restart does. */
@@ -307,18 +244,17 @@ export default class WatchdogService {
     states.clear();
     outages.clear();
     savedRecords.clear();
-    lastDailyDay = null;
-    isRestored = false;
+    daily = newDailyProgress();
+    restoredAtMs = null;
     evaluation = null;
-    deliveries = Promise.resolve();
+    queue = Promise.resolve();
     WatchdogService.deps = defaultDeps;
   }
 
-  /** Fold this pass's observations into the state; returns the targets that had one. */
-  private static _observe(nowMs: number): Set<string> {
+  /** Fold this pass's observations into the state. */
+  private static _observe(nowMs: number): void {
     const { deps } = WatchdogService;
     const liveIds = new Set<string>();
-    const observedIds = new Set<string>();
 
     for (const target of deps.getPushTargetIds()) {
       liveIds.add(target.id);
@@ -340,17 +276,14 @@ export default class WatchdogService {
           state.lastHeartbeatAtMs,
         );
       }
-      observedIds.add(target.id);
       // Fresh heartbeats turn it up in recordHeartbeat.
     }
 
     for (const target of deps.getPullTargets()) {
       liveIds.add(target.id);
       const state = ensureState({ ...target, mode: "pull" });
-      if (target.healthy === null) continue; // not yet checked — pending
-
-      observedIds.add(target.id);
-      if (target.healthy) observeUp(state, nowMs);
+      if (target.healthy === null) observeNothing(state, nowMs);
+      else if (target.healthy) observeUp(state, nowMs, target.missedCheck);
       else
         observeDown(
           state,
@@ -372,45 +305,33 @@ export default class WatchdogService {
     for (const id of outages.keys()) {
       if (!liveDeviceIds.has(id)) outages.delete(id);
     }
-    return observedIds;
   }
 
-  /** Send everything due, one delivery after the other so nothing is said twice. */
-  private static _deliverDue(nowMs: number): Promise<void> {
-    const delivery = deliveries.then(async () => {
-      const current = [...states.values()];
-      absorbIntoOutages(current, outages, nowMs);
-      const alerts = planAlerts(current, outages, WatchdogService.deps, nowMs);
-      for (const { message, items } of packLines(alerts)) {
-        // The rest is due again next pass; a webhook that refuses one
-        // message is not worth a second try right away.
-        if (!(await WatchdogService._send(message))) return;
-        for (const alert of items) alert.delivered(nowMs);
-      }
-    });
-    // One that throws must not stop every later one
-    deliveries = delivery.catch(() => {});
-    return delivery;
+  /** Send everything due, and save after each message the webhook took. */
+  private static async _deliverDue(nowMs: number): Promise<void> {
+    const current = [...states.values()];
+    updateOutages(current, outages, WatchdogService.deps, nowMs);
+    const alerts = planAlerts(current, outages, WatchdogService.deps, nowMs);
+    for (const { message, items } of packLines(alerts)) {
+      // The rest is due again next pass; a webhook that refuses one
+      // message is not worth a second try right away.
+      if (!(await WatchdogService._send(message))) return;
+      for (const alert of items) alert.delivered(nowMs);
+      await WatchdogService._persist();
+    }
   }
 
-  /** Once a day: what has been down for over a day, or nothing when nothing has. */
-  private static async _sendDailyMessage(
-    nowMs: number,
-    observedIds: Set<string>,
-  ): Promise<void> {
-    const day = dailyMessageDue(nowMs, lastDailyDay);
+  private static async _sendDailyReport(nowMs: number): Promise<void> {
     // Before the store was read, the last message and the real start of an
     // outage are both unknown.
-    if (!day || !isRestored) return;
-
-    const lines = stillDownLines(
-      [...states.values()].filter((state) => observedIds.has(state.id)),
-      nowMs,
+    if (restoredAtMs === null) return;
+    await sendDailyReport(
+      daily,
+      [...states.values()],
+      { startedAtMs: restoredAtMs, nowMs },
+      WatchdogService._send,
+      WatchdogService._persist,
     );
-    for (const { message } of packLines(lines)) {
-      if (!(await WatchdogService._send(message))) return;
-    }
-    lastDailyDay = day;
   }
 
   /** Whether the webhook took the message. */
@@ -429,7 +350,7 @@ export default class WatchdogService {
 
   /** Read back what the last process knew, retrying each pass until it works. */
   private static async _restore(nowMs: number): Promise<void> {
-    if (isRestored) return;
+    if (restoredAtMs !== null) return;
     try {
       const records = await WatchdogService.deps.store.load();
       for (const record of records) {
@@ -441,10 +362,10 @@ export default class WatchdogService {
           if (!outages.has(record.outage.id))
             outages.set(record.outage.id, record.outage);
         } else {
-          lastDailyDay ??= record.lastDay;
+          daily = record.progress;
         }
       }
-      isRestored = true;
+      restoredAtMs = nowMs;
       logger.info(`[Watchdog] Read back ${records.length} saved states`);
     } catch (error: unknown) {
       logger.warn(
@@ -455,8 +376,8 @@ export default class WatchdogService {
 
   private static async _persist(): Promise<void> {
     // Saving before the old states were read would overwrite them.
-    if (!isRestored) return;
-    const records = toRecords(states.values(), outages.values(), lastDailyDay);
+    if (restoredAtMs === null) return;
+    const records = toRecords(states.values(), outages.values(), daily);
     const json = new Map(
       records.map((record) => [record._id, JSON.stringify(record)]),
     );
