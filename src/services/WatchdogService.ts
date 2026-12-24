@@ -119,6 +119,19 @@ const savedRecords = new Map<string, string>();
 let evaluation: Promise<void> | null = null;
 let queue: Promise<void> = Promise.resolve();
 
+interface Heartbeat {
+  target: PushTarget;
+  atMs: number;
+  /** The reason of a /fail; null for a sign that all is well. */
+  failure: string | null;
+  note: string | null;
+}
+/**
+ * Accepted, and yet to be taken into the state, in the order they came. Kept
+ * apart from the queue, for one that comes while a post is on its way.
+ */
+let heartbeats: Heartbeat[] = [];
+
 /** Run a task once every earlier one has ended, however it ended. */
 function enqueue(task: () => Promise<void>): Promise<void> {
   const run = queue.then(task);
@@ -175,17 +188,11 @@ export default class WatchdogService {
     if (!target) return false;
 
     const nowMs = options.nowMs ?? Date.now();
+    const note = options.reason || null;
+    const failure = options.failed ? note || "explicit failure report" : null;
+    heartbeats.push({ target, atMs: nowMs, failure, note });
     enqueue(async () => {
       await WatchdogService._restore(nowMs);
-      const state = ensureState({ ...target, kind: "service", mode: "push" });
-      // A /fail is still a sign of life, so the silence starts over
-      state.lastHeartbeatAtMs = nowMs;
-      if (options.failed) {
-        observeDown(state, nowMs, options.reason || "explicit failure report");
-      } else {
-        observeUp(state, nowMs);
-        state.lastReason = options.reason || null;
-      }
       await WatchdogService._sendDue(nowMs, () =>
         WatchdogService._nextAlerts(nowMs, "heartbeat"),
       );
@@ -284,13 +291,30 @@ export default class WatchdogService {
     restoredAtMs = null;
     evaluation = null;
     queue = Promise.resolve();
+    heartbeats = [];
     WatchdogService.deps = defaultDeps;
+  }
+
+  private static _takeHeartbeats(): void {
+    for (const { target, atMs, failure, note } of heartbeats) {
+      const state = ensureState({ ...target, kind: "service", mode: "push" });
+      // A /fail is still a sign of life, so the silence starts over
+      state.lastHeartbeatAtMs = atMs;
+      if (failure) {
+        observeDown(state, atMs, failure);
+      } else {
+        observeUp(state, atMs);
+        state.lastReason = note;
+      }
+    }
+    heartbeats = [];
   }
 
   /** Bring the state in line with the registry and with what is observed now. */
   private static _reconcile(nowMs: number): void {
     const { deps } = WatchdogService;
     const liveIds = new Set<string>();
+    WatchdogService._takeHeartbeats();
 
     for (const target of deps.getPushTargetIds()) {
       liveIds.add(target.id);
@@ -317,7 +341,7 @@ export default class WatchdogService {
           state.lastHeartbeatAtMs,
         );
       }
-      // Fresh heartbeats turn it up in recordHeartbeat.
+      // Fresh heartbeats turn it up in _takeHeartbeats.
     }
 
     for (const target of deps.getPullTargets()) {

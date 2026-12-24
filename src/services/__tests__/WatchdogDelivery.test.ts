@@ -319,6 +319,69 @@ describe("a registry that changes while a post is on its way", () => {
     );
   });
 
+  describe("with a heartbeat that comes in meanwhile", () => {
+    const pushTargets = Array.from({ length: SIZE }, (_, index) => ({
+      id: `bot-${index}`,
+      name: `bot-${index}`,
+      device: null,
+    }));
+    const last = pushTargets[SIZE - 1].id;
+
+    /** Every pusher reports a failure; within the next post taken, the last one is well again. */
+    function failAll(alerts: string[], atMs: number) {
+      for (const { id } of pushTargets)
+        WatchdogService.recordHeartbeat(id, {
+          failed: true,
+          reason: "wedged ".repeat(12),
+          nowMs: atMs,
+        });
+      const { sendAlert } = WatchdogService.deps;
+      return (beatsAtMs: number) => {
+        alerts.length = 0;
+        WatchdogService.deps.sendAlert = async (message) => {
+          await sendAlert(message);
+          if (alerts.length === 1)
+            WatchdogService.recordHeartbeat(last, { nowMs: beatsAtMs });
+        };
+      };
+    }
+
+    it("neither tells of a failure that ended nor of its recovery", async () => {
+      const { alerts, webhook } = setup({ pushTargets });
+      webhook.refuses = true;
+      const beatInNextPost = failAll(alerts, T0);
+      await WatchdogService.settled();
+      webhook.refuses = false;
+      beatInNextPost(T0 + MINUTE + 1000);
+      await WatchdogService.evaluate(T0 + MINUTE);
+      await WatchdogService.settled();
+      await WatchdogService.evaluate(T0 + 2 * MINUTE);
+      expect(alerts.length).toBeGreaterThan(1);
+      expect(alerts.join("\n").match(/🔴/g)).toHaveLength(SIZE - 1);
+      expect(alerts.join("\n")).not.toContain(`**${last}**`);
+    });
+
+    it("leaves it out of the rest of the daily report, and tells its recovery once", async () => {
+      const { alerts } = setup({ pushTargets });
+      const beatInNextPost = failAll(alerts, NINE - 2 * DAY);
+      await WatchdogService.settled();
+      // All but the last have been down a little longer, so it is listed last
+      for (const { id } of pushTargets.slice(0, -1))
+        WatchdogService.getState(id)!.unhealthySinceMs! -= DAY;
+      for (const { id } of pushTargets)
+        WatchdogService.getState(id)!.lastHeartbeatAtMs = NINE;
+      beatInNextPost(NINE + 1000);
+      await WatchdogService.evaluate(NINE);
+      await WatchdogService.settled();
+      const report = alerts.filter((post) => post.startsWith("**Still down**"));
+      expect(report.length).toBeGreaterThan(1);
+      expect(report.join("\n")).not.toContain(`**${last}**`);
+      expect(alerts.filter((post) => post.includes(`**${last}**`))).toEqual([
+        `🟢 **${last}** recovered after 2d`,
+      ]);
+    });
+  });
+
   it("writes the daily report from what holds once the alerts are out", async () => {
     const { alerts, pullTargets } = setup({
       pullTargets: [
@@ -346,17 +409,18 @@ describe("one thing after the other", () => {
     WatchdogService.deps.sendAlert = async (message) => {
       sending++;
       atOnce = Math.max(atOnce, sending);
+      if (sent.length === 0)
+        WatchdogService.recordHeartbeat("lupos-bot", {
+          failed: true,
+          nowMs: T0 + 2 * MINUTE,
+        });
       await new Promise((resolve) => setImmediate(resolve));
       sent.push(message);
       sending--;
     };
     await WatchdogService.evaluate(T0);
-    const pass = WatchdogService.evaluate(T0 + 2 * MINUTE);
-    WatchdogService.recordHeartbeat("lupos-bot", {
-      failed: true,
-      nowMs: T0 + 2 * MINUTE,
-    });
-    await Promise.all([pass, WatchdogService.settled()]);
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+    await WatchdogService.settled();
     expect(atOnce).toBe(1);
     expect(sent).toHaveLength(2);
     expect(sent.join().match(/notes-service/g)).toHaveLength(1);
