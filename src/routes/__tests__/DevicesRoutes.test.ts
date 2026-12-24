@@ -84,7 +84,7 @@ it("says why an entry is down or not checked, beside the fields it always had", 
       container: expect.objectContaining({ state: "exited", stale: false }),
       healthy: false,
       responseTimeMs: null,
-      error: "Connection refused",
+      error: "Its container stopped 2 hours ago (exit code 137)",
       checkedAt: expect.any(String),
     }),
     expect.objectContaining({

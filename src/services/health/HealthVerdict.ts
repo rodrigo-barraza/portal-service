@@ -45,8 +45,8 @@ export interface HealthSurroundings {
 }
 
 export interface HealthJudgement extends HealthVerdict {
-  /** Whether what is at its address, answering or not, is something else. */
-  isAddressTaken: boolean;
+  /** Whether what its address gave back, an answer or a failure, is known to be its own. */
+  isOwnResponse: boolean;
 }
 
 interface Address {
@@ -273,8 +273,8 @@ function judgeBy(
   const verdict = (
     status: HealthVerdict["status"],
     statusReason: string | null,
-    isAddressTaken = false,
-  ): HealthJudgement => ({ status, statusReason, container, isAddressTaken });
+    isOwnResponse = false,
+  ): HealthJudgement => ({ status, statusReason, container, isOwnResponse });
 
   const neverProbed = notProbedReason(subject, surroundings);
   if (neverProbed) return verdict("unmonitored", neverProbed);
@@ -283,6 +283,7 @@ function judgeBy(
   // Without a container, nothing says the entry should be running at all.
   const deployed = Boolean(subject.dockerProject) || own !== null;
 
+  // It can't have answered, so whatever came back is something else's
   if (own && own.state !== RUNNING)
     return verdict("down", stoppedContainerWords(own));
 
@@ -293,7 +294,6 @@ function judgeBy(
     return verdict(
       deployed ? "down" : "unmonitored",
       `${occupant.name} ${probe.healthy ? "answers" : "runs"} at its address, so nothing is known about ${subject.name} itself`,
-      true,
     );
 
   if (probe.healthy) {
@@ -306,31 +306,35 @@ function judgeBy(
       return verdict(
         "healthy",
         "It missed its last check and is being checked again",
+        true,
       );
     return verdict(
       "healthy",
       container?.health === "unhealthy"
         ? "It answers, but its container's own health check fails"
         : null,
+      true,
     );
   }
 
   const failure = probeErrorWords(probe.error);
+  // One that is deployed is down either way: it fails there, or isn't there
+  if (occupant === "undecided")
+    return verdict(
+      deployed ? "down" : "unknown",
+      `Another project is registered at the same address, and we can't tell which one fails there: ${failure}`,
+    );
   if (subject.watchdog === "off" && !deployed)
     return verdict(
       "unmonitored",
       `${capitalize(failure)}. Its alerts are off, so it may simply not be started`,
-    );
-  if (occupant === "undecided" && !deployed)
-    return verdict(
-      "unknown",
-      `Another project is registered at the same address, and we can't tell which one fails there: ${failure}`,
     );
   return verdict(
     "down",
     own && !container?.stale
       ? `Its container runs, but ${failure}`
       : capitalize(failure),
+    true,
   );
 }
 

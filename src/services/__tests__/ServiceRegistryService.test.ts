@@ -280,4 +280,74 @@ describe("containers", () => {
       metadata: null,
     });
   });
+
+  it.each([
+    ["fails", 503],
+    ["works", 200],
+  ])(
+    "shows a stopped project nothing of a replacement that %s",
+    async (_name, httpStatus) => {
+      register([
+        project("notes-service", "http://10.9.9.2:5612"),
+        project("old-client", "http://10.9.9.2:5612"),
+      ]);
+      fetchMock.mockImplementation(async () =>
+        Response.json({ version: "9.9.9" }, { status: httpStatus }),
+      );
+      const ports = [{ publicPort: 5612 }];
+      getAll.mockResolvedValueOnce([
+        {
+          name: "notes-service",
+          device: "synology",
+          state: "running",
+          status: "Up 2 days",
+          ports,
+        },
+        {
+          name: "old-client",
+          device: "synology",
+          state: "exited",
+          status: "Exited (0) 6 weeks ago",
+          ports,
+        },
+      ]);
+      const [notes, old] = await ServiceRegistryService.checkAll();
+      expect(notes.metadata).toEqual({ version: "9.9.9" });
+      const stopped = "Its container stopped 6 weeks ago (exit code 0)";
+      expect(old).toMatchObject({
+        status: "down",
+        statusReason: stopped,
+        healthy: false,
+        responseTimeMs: null,
+        metadata: null,
+        error: stopped,
+      });
+      expect(JSON.stringify(old)).not.toMatch(/503|9\.9\.9/);
+    },
+  );
+
+  it("does not hold a project up on what its predecessor answered", async () => {
+    register([project("notes-service", "http://10.9.9.2:5612")]);
+    const ports = [{ publicPort: 5612 }];
+    const running = {
+      device: "synology",
+      state: "running",
+      status: "Up",
+      ports,
+    };
+    fetchMock.mockImplementation(async () =>
+      Response.json({ version: "9.9.9" }),
+    );
+    getAll.mockResolvedValueOnce([{ ...running, name: "old-client" }]);
+    expect((await ServiceRegistryService.checkAll())[0].status).toBe("down");
+
+    // The port is its own now, and it doesn't answer yet
+    fetchMock.mockImplementation(async () => new Response("", { status: 502 }));
+    getAll.mockResolvedValueOnce([{ ...running, name: "notes-service" }]);
+    expect((await ServiceRegistryService.checkAll())[0]).toMatchObject({
+      status: "down",
+      metadata: null,
+      error: "HTTP 502",
+    });
+  });
 });

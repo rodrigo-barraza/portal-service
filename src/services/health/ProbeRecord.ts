@@ -32,11 +32,12 @@ export function failedProbe(error: string): ProbeFields {
 }
 
 /**
- * The probe's fields as the verdict allows them. An answer that turned out
- * not to be the entry's own brings neither its health nor its metadata.
+ * The probe's fields as the verdict allows them. What isn't known to be the
+ * entry's own brings nothing of it: no metadata, no time and no error, for
+ * which the verdict's reason stands instead.
  */
 function probeFieldsFor(
-  { status, statusReason, isAddressTaken }: HealthJudgement,
+  { status, statusReason, isOwnResponse }: HealthJudgement,
   probe: ProbeFields | null,
 ): ProbeFields {
   const unread = { healthy: false, responseTimeMs: null, metadata: null };
@@ -51,11 +52,10 @@ function probeFieldsFor(
     case "unknown":
       return { ...unread, error: statusReason, checkedAt: null };
     case "healthy":
-      return probe!;
     case "down":
-      return probe!.healthy || isAddressTaken
-        ? { ...unread, error: statusReason, checkedAt: probe!.checkedAt }
-        : probe!;
+      return isOwnResponse
+        ? probe!
+        : { ...unread, error: statusReason, checkedAt: probe!.checkedAt };
   }
 }
 

@@ -32,6 +32,10 @@ const probes = new Map<string, ProbeRecord>();
 // healthy→down transitions (see _checkService).
 const consecutiveFailedRounds = new Map<string, number>();
 
+// The projects the last round showed as healthy. Not every address that
+// answered counts: another project may have been the one behind it.
+let shownHealthy = new Set<string>();
+
 let roundInflight: Promise<ServiceStatus[]> | null = null;
 let lastRoundEndedAtMs = 0;
 let recheckTimer: ReturnType<typeof setTimeout> | null = null;
@@ -167,7 +171,13 @@ export default class ServiceRegistryService {
       if (!probes.has(id)) consecutiveFailedRounds.delete(id);
     }
 
-    return ServiceRegistryService.list();
+    const statuses = ServiceRegistryService.list();
+    shownHealthy = new Set(
+      statuses
+        .filter(({ status }) => status === "healthy")
+        .map((status) => status.id),
+    );
+    return statuses;
   }
 
   public static async _checkService(
@@ -202,7 +212,8 @@ export default class ServiceRegistryService {
 
     const previous = probes.get(id);
     if (
-      previous?.fields.healthy &&
+      previous &&
+      shownHealthy.has(id) &&
       previous.target === healthTarget(service) &&
       failedRounds < ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS
     ) {
@@ -268,6 +279,7 @@ export default class ServiceRegistryService {
   public static _resetForTests(): void {
     probes.clear();
     consecutiveFailedRounds.clear();
+    shownHealthy.clear();
     roundInflight = null;
     lastRoundEndedAtMs = 0;
   }

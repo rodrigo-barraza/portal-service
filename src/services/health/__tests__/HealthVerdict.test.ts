@@ -234,6 +234,28 @@ describe("judgeHealth", () => {
   });
 });
 
+describe("whose response it is", () => {
+  const serverError = { ...refused, error: "HTTP 503" };
+
+  it.each(["exited", "created", "paused", "restarting", "dead"])(
+    "is never that of a container that is %s",
+    (state) => {
+      const itself = surroundings([container({ state }, 5612)]);
+      for (const probe of [answered, refused, serverError])
+        expect(judgeHealth(subject(), probe, itself)).toMatchObject({
+          status: "down",
+          isOwnResponse: false,
+        });
+    },
+  );
+
+  it("is its own when its container runs there, whether that works or fails", () => {
+    const itself = surroundings([container({}, 5612)]);
+    for (const probe of [answered, refused, serverError])
+      expect(judgeHealth(subject(), probe, itself).isOwnResponse).toBe(true);
+  });
+});
+
 describe("two entries at one address", () => {
   const tower = subject({
     id: "tower-client",
@@ -294,7 +316,7 @@ describe("two entries at one address", () => {
     expect(judgeHealth(moved, answered, both)).toMatchObject({
       status: "down",
       statusReason: expect.stringContaining("Paper Harvest answers"),
-      isAddressTaken: true,
+      isOwnResponse: false,
     });
     expect(judgeHealth(harvest, answered, both).status).toBe("healthy");
   });
@@ -328,8 +350,16 @@ describe("two entries at one address", () => {
           "Paper Harvest runs at its address, so nothing is known about Tower Client itself",
       });
       const blind = surroundings(null, [tower, harvest]);
-      expect(judgeHealth(tower, failure, blind).status).toBe("unknown");
-      expect(judgeHealth(harvest, failure, blind).status).toBe("down");
+      for (const watchdog of [null, "off"]) {
+        expect(judgeHealth({ ...tower, watchdog }, failure, blind).status).toBe(
+          "unknown",
+        );
+      }
+      expect(judgeHealth(harvest, failure, blind)).toMatchObject({
+        status: "down",
+        statusReason: expect.stringContaining("we can't tell which one"),
+        isOwnResponse: false,
+      });
     },
   );
 
