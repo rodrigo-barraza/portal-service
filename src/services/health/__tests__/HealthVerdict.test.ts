@@ -25,6 +25,8 @@ function subject(overrides: Partial<HealthSubject> = {}): HealthSubject {
     device: "synology",
     dockerProject: id,
     watchdog: null,
+    hasOwnClient: false,
+    uncheckable: null,
     ...overrides,
   };
 }
@@ -50,6 +52,7 @@ function surroundings(
 ): HealthSurroundings {
   return {
     containers: new Map(containers ? [["synology", containers]] : []),
+    staleDevices: new Set(),
     subjects,
     localDevice,
     deviceName: (deviceId) => DEVICE_NAMES[deviceId] ?? deviceId,
@@ -93,6 +96,23 @@ describe("notProbedReason", () => {
       notProbedReason(tower, surroundings(null, [], "workstation")),
     ).toBeNull();
   });
+
+  it("asks an entry with a client of its own whatever its address is", () => {
+    const mongo = subject({
+      kind: "infrastructure",
+      url: "",
+      dockerProject: null,
+      hasOwnClient: true,
+    });
+    expect(notProbedReason(mongo, surroundings(null))).toBeNull();
+    expect(judgeHealth(mongo, refused, surroundings(null)).status).toBe("down");
+    expect(
+      notProbedReason(
+        { ...mongo, uncheckable: "Not set up" },
+        surroundings(null),
+      ),
+    ).toBe("Not set up");
+  });
 });
 
 describe("judgeHealth", () => {
@@ -114,6 +134,7 @@ describe("judgeHealth", () => {
       finishedAt: null,
       exitCode: null,
       protected: false,
+      stale: false,
     });
   });
 
@@ -260,6 +281,58 @@ describe("two entries at one address", () => {
     expect(judgeHealth(missing, answered, occupied).status).toBe("down");
   });
 
+  it("gives nobody the answer of the container that publishes the port", () => {
+    // Its container runs, on another port than the registry says
+    const moved = subject({ id: "old-client", url: `http://${NAS}:3018` });
+    const both = surroundings(
+      [
+        container({ name: "old-client" }, 3999),
+        container({ name: "paper-harvest-client" }, 3018),
+      ],
+      [moved, harvest],
+    );
+    expect(judgeHealth(moved, answered, both)).toMatchObject({
+      status: "down",
+      statusReason: expect.stringContaining("Paper Harvest answers"),
+      isAddressTaken: true,
+    });
+    expect(judgeHealth(harvest, answered, both).status).toBe("healthy");
+  });
+
+  it("knows a container reached through the ports of the one it shares a network with", () => {
+    const torrents = subject({ id: "torrents", url: `http://${NAS}:8080` });
+    const behindVpn = surroundings(
+      [
+        container({ name: "torrents", ports: [] }),
+        container({ name: "vpn" }, 8080),
+      ],
+      [torrents],
+    );
+    expect(judgeHealth(torrents, answered, behindVpn).status).toBe("healthy");
+  });
+
+  it.each([
+    ["an error", { ...refused, error: "HTTP 502" }],
+    ["no connection", refused],
+  ])(
+    "blames only the owner of the address when it gives %s",
+    (_name, failure) => {
+      const occupied = surroundings(
+        [container({ name: "paper-harvest-client" }, 3018)],
+        [tower, harvest],
+      );
+      expect(judgeHealth(harvest, failure, occupied).status).toBe("down");
+      expect(judgeHealth(tower, failure, occupied)).toMatchObject({
+        status: "unmonitored",
+        statusReason:
+          "Paper Harvest runs at its address, so nothing is known about Tower Client itself",
+      });
+      const blind = surroundings(null, [tower, harvest]);
+      expect(judgeHealth(tower, failure, blind).status).toBe("unknown");
+      expect(judgeHealth(harvest, failure, blind).status).toBe("down");
+    },
+  );
+
   it("recognizes a container on the host's own network, which publishes no port", () => {
     const occupied = surroundings(
       [container({ name: "paper-harvest-client", ports: [] })],
@@ -280,6 +353,53 @@ describe("two entries at one address", () => {
       [tower],
     );
     expect(judgeHealth(tower, answered, stopped).status).toBe("healthy");
+  });
+});
+
+describe("a container list that is no longer current", () => {
+  const stale = (
+    containers: ContainerReading[],
+    subjects: HealthSubject[] = [],
+  ): HealthSurroundings => ({
+    ...surroundings(containers, subjects),
+    staleDevices: new Set(["synology"]),
+  });
+  const stopped = container({
+    state: "exited",
+    status: "Exited (0) 2 hours ago",
+  });
+
+  it("does not outweigh an answer of just now", () => {
+    expect(judgeHealth(subject(), answered, stale([stopped]))).toMatchObject({
+      status: "healthy",
+      statusReason:
+        "It answers. Docker last reported its container as stopped, but can't be read now",
+      container: { state: "exited", stale: true },
+    });
+    const taken = container({ name: "paper-harvest-client" }, 5612);
+    expect(judgeHealth(subject(), answered, stale([taken])).status).toBe(
+      "healthy",
+    );
+  });
+
+  it("still backs an answer, and still explains a failure", () => {
+    const notes = subject();
+    const twin = subject({ id: "notes-next", dockerProject: null });
+    expect(
+      judgeHealth(notes, answered, stale([container()], [notes, twin])).status,
+    ).toBe("healthy");
+    expect(judgeHealth(subject(), refused, stale([stopped]))).toMatchObject({
+      status: "down",
+      statusReason: "Its container stopped 2 hours ago (exit code 0)",
+    });
+    expect(
+      judgeHealth(subject(), refused, stale([container()])).statusReason,
+    ).toBe("It refuses connections");
+  });
+
+  it("counts over a check that is held for one more round", () => {
+    const held = { ...answered, error: "Unconfirmed failure (1/2): Timeout" };
+    expect(judgeHealth(subject(), held, stale([stopped])).status).toBe("down");
   });
 });
 

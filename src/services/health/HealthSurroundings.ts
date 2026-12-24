@@ -5,8 +5,9 @@
 import { DEVICES, INFRASTRUCTURE, PROJECTS } from "../../config.ts";
 import type { InfrastructureEntry, ProjectEntry } from "../../types.ts";
 import { DeviceResolver } from "../../utils/DeviceResolver.ts";
-import { knownContainers } from "./ContainerDirectory.ts";
+import { knownContainers, staleDevices } from "./ContainerDirectory.ts";
 import type { HealthSubject, HealthSurroundings } from "./HealthVerdict.ts";
+import { probeOf } from "./InfrastructureProbes.ts";
 
 export function serviceSubject(
   id: string,
@@ -21,6 +22,8 @@ export function serviceSubject(
     device: service.device,
     dockerProject: service.dockerProject,
     watchdog: service.watchdog ?? null,
+    hasOwnClient: false,
+    uncheckable: null,
   };
 }
 
@@ -28,6 +31,7 @@ export function infrastructureSubject(
   id: string,
   infra: InfrastructureEntry,
 ): HealthSubject {
+  const { hasOwnClient, uncheckable } = probeOf(infra);
   return {
     id,
     name: infra.name,
@@ -37,6 +41,8 @@ export function infrastructureSubject(
     device: infra.device,
     dockerProject: null,
     watchdog: infra.watchdog ?? null,
+    hasOwnClient,
+    uncheckable,
   };
 }
 
@@ -49,6 +55,7 @@ export function currentSurroundings(): HealthSurroundings {
 
   return {
     containers: knownContainers(),
+    staleDevices: staleDevices(),
     subjects: [
       ...Object.entries(PROJECTS).map(([id, service]) =>
         serviceSubject(id, service),

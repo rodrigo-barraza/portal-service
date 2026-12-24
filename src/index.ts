@@ -31,6 +31,7 @@ import InfrastructureRegistryService from "./services/InfrastructureRegistryServ
 import ContainerMetricsService from "./services/ContainerMetricsService.ts";
 import DockerStatsService from "./services/DockerStatsService.ts";
 import WatchdogService from "./services/WatchdogService.ts";
+import { closeProbeClient } from "./services/health/InfrastructureProbes.ts";
 import ScreenshotService from "./services/ScreenshotService.ts";
 import GoogleAnalyticsService from "./services/GoogleAnalyticsService.ts";
 import GoogleCloudUsageService from "./services/GoogleCloudUsageService.ts";
@@ -293,7 +294,7 @@ function scheduleDeferredRegistryRecovery(): void {
     MILLISECONDS_PER_MINUTE,
   );
   registerCleanup(() => clearInterval(healthCheckTimer));
-  registerCleanup(() => InfrastructureRegistryService.closeHealthCheckClient());
+  registerCleanup(closeProbeClient);
 
   // Docker stats ring buffer (+ persisted metrics every 30s)
   DockerStatsService.startCollector();

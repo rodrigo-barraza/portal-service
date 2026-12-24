@@ -226,4 +226,58 @@ describe("containers", () => {
       statusReason: "Its container stopped 5 seconds ago (exit code 1)",
     });
   });
+
+  it("goes by the answer once Docker's list is minutes old", async () => {
+    vi.useFakeTimers({ now: Date.now(), toFake: ["Date"] });
+    register([project("notes-service", "http://10.9.9.2:5612")]);
+    // The collector serves its last list while Docker doesn't answer
+    const lastList = [
+      {
+        name: "notes-service",
+        device: "synology",
+        state: "exited",
+        status: "Exited (0) 2 hours ago",
+        ports: [],
+      },
+    ];
+    getAll.mockResolvedValue(lastList);
+    const seen: string[] = [];
+    for (let round = 0; round < 5; round++) {
+      seen.push((await ServiceRegistryService.checkAll())[0].status);
+      vi.setSystemTime(Date.now() + 60_000);
+    }
+    getAll.mockResolvedValue([]);
+    expect(seen).toEqual(["down", "down", "down", "down", "healthy"]);
+  });
+
+  it("never passes on what another project's container answers", async () => {
+    register([
+      project("notes-service", "http://10.9.9.2:5612"),
+      project("old-client", "http://10.9.9.2:5612"),
+    ]);
+    fetchMock.mockImplementation(async () =>
+      Response.json({ secretOfNotes: true }, { status: 503 }),
+    );
+    getAll.mockResolvedValueOnce([
+      {
+        name: "notes-service",
+        device: "synology",
+        state: "running",
+        status: "Up 2 days",
+        ports: [{ publicPort: 5612 }],
+      },
+    ]);
+    const [notes, old] = await ServiceRegistryService.checkAll();
+    expect(notes).toMatchObject({
+      status: "down",
+      error: "HTTP 503",
+      metadata: { secretOfNotes: true },
+    });
+    expect(old).toMatchObject({
+      status: "down",
+      error:
+        "notes-service runs at its address, so nothing is known about old-client itself",
+      metadata: null,
+    });
+  });
 });

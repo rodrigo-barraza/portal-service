@@ -258,6 +258,8 @@ export interface HealthContainer {
   finishedAt: string | null;
   exitCode: number | null;
   protected: boolean;
+  /** Its device's Docker hasn't been read for a while, so this may be out of date. */
+  stale: boolean;
 }
 
 export interface HealthVerdict {

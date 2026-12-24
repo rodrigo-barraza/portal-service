@@ -219,6 +219,9 @@ export const HEALTH_CHECK_TIMEOUT_MS = 3000;
 export const HEALTH_CHECK_CONCURRENCY = 8;
 // A forced refresh this soon after the last round gets that round's answer.
 export const HEALTH_REFRESH_COOLDOWN_MS = 15_000;
+// Container lists are read every health round, and collected at least that
+// often. One older than three rounds is no longer what runs now.
+export const CONTAINER_LIST_MAX_AGE_MS = 3 * 60_000;
 
 // ── Google Analytics (GA4 Data API) ───────────────────────────
 export const GOOGLE_ANALYTICS_CREDENTIALS =

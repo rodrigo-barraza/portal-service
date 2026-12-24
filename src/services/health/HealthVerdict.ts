@@ -20,6 +20,10 @@ export interface HealthSubject {
   device: string;
   dockerProject: string | null;
   watchdog: string | null;
+  /** Asked through a client this service configures, so its registered address decides nothing. */
+  hasOwnClient: boolean;
+  /** Why this service has no way to check it, whatever its address; null when it has one. */
+  uncheckable: string | null;
 }
 
 export interface ProbeOutcome {
@@ -30,12 +34,19 @@ export interface ProbeOutcome {
 
 export interface HealthSurroundings {
   containers: ReadonlyMap<string, ContainerReading[]>;
+  /** Devices whose Docker hasn't been read for a while: their containers may be otherwise by now. */
+  staleDevices: ReadonlySet<string>;
   subjects: HealthSubject[];
   /** The device this process runs on, when it is a registered one. */
   localDevice: string | null;
   deviceName: (deviceId: string) => string;
   /** Which device a hostname belongs to; null when none is registered with it. */
   deviceOfHost: (hostname: string) => string | null;
+}
+
+export interface HealthJudgement extends HealthVerdict {
+  /** Whether what is at its address, answering or not, is something else. */
+  isAddressTaken: boolean;
 }
 
 interface Address {
@@ -70,6 +81,7 @@ export function notProbedReason(
   subject: HealthSubject,
   surroundings: Pick<HealthSurroundings, "localDevice" | "deviceName">,
 ): string | null {
+  if (subject.hasOwnClient) return subject.uncheckable;
   if (!subject.url) {
     const type = subject.projectType?.toLowerCase();
     if (type === "library" || type === "kit" || type === "tool")
@@ -85,7 +97,7 @@ export function notProbedReason(
   ) {
     return `Its address is localhost, which only ${surroundings.deviceName(subject.device)} itself can reach`;
   }
-  return null;
+  return subject.uncheckable;
 }
 
 function addressOf(
@@ -117,6 +129,11 @@ function publisherOf(
         container.ports.some((port) => port.publicPort === address.port),
     ) ?? null
   );
+}
+
+/** On the host's own network, or in another container's, it lists no ports of its own. */
+function publishesNothing(container: ContainerReading): boolean {
+  return container.ports.every((port) => !port.publicPort);
 }
 
 function registeredOwner(
@@ -160,22 +177,28 @@ export function findOwnContainer(
 
 type Occupant = { name: string } | "undecided" | null;
 
-/** Who really answers at the entry's address, when it isn't the entry itself. */
+/** Who is really at the entry's address, when it isn't the entry itself. */
 function findOccupant(
   subject: HealthSubject,
   own: ContainerReading | null,
   surroundings: HealthSurroundings,
 ): Occupant {
+  // Nobody else speaks its protocol and takes its credentials
+  if (subject.hasOwnClient) return null;
   const address = addressOf(subject, surroundings);
   if (!address?.device) return null;
-  if (own?.state === RUNNING && own.device === address.device) return null;
+  const isOwnRunning = own?.state === RUNNING && own.device === address.device;
 
   const publisher = publisherOf(address, surroundings);
-  if (publisher && publisher !== own && publisher.name !== subject.id) {
-    return {
-      name: registeredOwner(publisher, surroundings)?.name ?? publisher.name,
-    };
+  if (publisher) {
+    if (publisher === own || publisher.name === subject.id) return null;
+    const owner = registeredOwner(publisher, surroundings);
+    // A container that lives in another's network (a VPN's, a proxy's) is
+    // reached through the ports of that one.
+    if (!owner && isOwnRunning && publishesNothing(own)) return null;
+    return { name: owner?.name ?? publisher.name };
   }
+  if (isOwnRunning) return null;
 
   // A container on the host's own network publishes no port, so two entries
   // registered at one address are compared by whose container runs.
@@ -188,9 +211,10 @@ function findOccupant(
     );
   });
   if (sharing.length === 0) return null;
-  const running = sharing.find(
-    (other) => findOwnContainer(other, surroundings)?.state === RUNNING,
-  );
+  const running = sharing.find((other) => {
+    const container = findOwnContainer(other, surroundings);
+    return container?.state === RUNNING && publishesNothing(container);
+  });
   return running ? { name: running.name } : "undecided";
 }
 
@@ -214,6 +238,7 @@ function stoppedContainerWords(container: ContainerReading): string {
 
 function toHealthContainer(
   container: ContainerReading | null,
+  { staleDevices }: HealthSurroundings,
 ): HealthContainer | null {
   if (!container) return null;
   // Docker puts the health check's result in the status text: "Up 2 days (healthy)"
@@ -233,21 +258,23 @@ function toHealthContainer(
     finishedAt: container.lifecycle?.finishedAt ?? null,
     exitCode: container.lifecycle?.exitCode ?? null,
     protected: container.protected ?? false,
+    stale: staleDevices.has(container.device),
   };
 }
 
-/** The one place that decides an entry's status and says why. */
-export function judgeHealth(
+/** The verdict, taking every container reading at its word. */
+function judgeBy(
   subject: HealthSubject,
   probe: ProbeOutcome | null,
   surroundings: HealthSurroundings,
-): HealthVerdict {
+): HealthJudgement {
   const own = findOwnContainer(subject, surroundings);
-  const container = toHealthContainer(own);
+  const container = toHealthContainer(own, surroundings);
   const verdict = (
     status: HealthVerdict["status"],
     statusReason: string | null,
-  ): HealthVerdict => ({ status, statusReason, container });
+    isAddressTaken = false,
+  ): HealthJudgement => ({ status, statusReason, container, isAddressTaken });
 
   const neverProbed = notProbedReason(subject, surroundings);
   if (neverProbed) return verdict("unmonitored", neverProbed);
@@ -259,17 +286,21 @@ export function judgeHealth(
   if (own && own.state !== RUNNING)
     return verdict("down", stoppedContainerWords(own));
 
+  // Whether the address works or fails, it says nothing about an entry
+  // that isn't the one behind it.
+  const occupant = findOccupant(subject, own, surroundings);
+  if (occupant && occupant !== "undecided")
+    return verdict(
+      deployed ? "down" : "unmonitored",
+      `${occupant.name} ${probe.healthy ? "answers" : "runs"} at its address, so nothing is known about ${subject.name} itself`,
+      true,
+    );
+
   if (probe.healthy) {
-    const occupant = findOccupant(subject, own, surroundings);
     if (occupant === "undecided")
       return verdict(
         "unknown",
         "Something answers, but another project is registered at the same address and we can't tell which one it is",
-      );
-    if (occupant)
-      return verdict(
-        deployed ? "down" : "unmonitored",
-        `${occupant.name} answers at its address, so nothing is known about ${subject.name} itself`,
       );
     if (probe.error)
       return verdict(
@@ -290,8 +321,46 @@ export function judgeHealth(
       "unmonitored",
       `${capitalize(failure)}. Its alerts are off, so it may simply not be started`,
     );
+  if (occupant === "undecided" && !deployed)
+    return verdict(
+      "unknown",
+      `Another project is registered at the same address, and we can't tell which one fails there: ${failure}`,
+    );
   return verdict(
     "down",
-    own ? `Its container runs, but ${failure}` : capitalize(failure),
+    own && !container?.stale
+      ? `Its container runs, but ${failure}`
+      : capitalize(failure),
   );
+}
+
+/** The one place that decides an entry's status and says why. */
+export function judgeHealth(
+  subject: HealthSubject,
+  probe: ProbeOutcome | null,
+  surroundings: HealthSurroundings,
+): HealthJudgement {
+  const judgement = judgeBy(subject, probe, surroundings);
+  const { containers, staleDevices } = surroundings;
+  const hasAnswered = probe?.healthy && !probe.error;
+  if (!hasAnswered || judgement.status === "healthy" || staleDevices.size === 0)
+    return judgement;
+
+  // It answered just now. What Docker said a while ago doesn't outweigh that.
+  const current = judgeBy(subject, probe, {
+    ...surroundings,
+    containers: new Map(
+      [...containers].filter(([device]) => !staleDevices.has(device)),
+    ),
+  });
+  const { container } = judgement;
+  const isStoppedByOldWord =
+    current.status === "healthy" && container && container.state !== RUNNING;
+  return {
+    ...current,
+    container,
+    statusReason: isStoppedByOldWord
+      ? "It answers. Docker last reported its container as stopped, but can't be read now"
+      : current.statusReason,
+  };
 }

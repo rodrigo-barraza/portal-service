@@ -14,14 +14,14 @@ import {
   statusesNow,
 } from "./health/HealthSurroundings.ts";
 import {
-  judgeHealth,
   notProbedReason,
   type HealthSurroundings,
 } from "./health/HealthVerdict.ts";
 import { describeProbeError } from "./health/ProbeError.ts";
 import { runProbe } from "./health/ProbeLimiter.ts";
 import {
-  probeFieldsFor,
+  failedProbe,
+  healthFields,
   type ProbeFields,
   type ProbeRecord,
 } from "./health/ProbeRecord.ts";
@@ -49,16 +49,6 @@ function toStatus(
   service: ProjectEntry,
   surroundings: HealthSurroundings,
 ): ServiceStatus {
-  const record = probes.get(id);
-  // An answer from an address the registry has since changed says nothing
-  // about the new one.
-  const probe = record?.target === healthTarget(service) ? record : null;
-  const verdict = judgeHealth(
-    serviceSubject(id, service),
-    probe?.fields ?? null,
-    surroundings,
-  );
-
   return {
     id,
     name: service.name,
@@ -84,8 +74,12 @@ function toStatus(
     // Lets the client open the project's Web Analytics tab without a
     // second lookup against /google-analytics/properties.
     analyticsPropertyId: service.analyticsPropertyId,
-    ...verdict,
-    ...probeFieldsFor(verdict, probe?.fields ?? null),
+    ...healthFields(
+      serviceSubject(id, service),
+      healthTarget(service),
+      probes.get(id),
+      surroundings,
+    ),
   };
 }
 
@@ -265,13 +259,7 @@ export default class ServiceRegistryService {
         logger.warn(
           `[ServiceRegistry] ${service.name} unreachable: ${errorDetail}`,
         );
-        return {
-          healthy: false,
-          responseTimeMs: null,
-          metadata: null,
-          error: errorDetail,
-          checkedAt: new Date().toISOString(),
-        };
+        return failedProbe(errorDetail);
       }
     });
   }

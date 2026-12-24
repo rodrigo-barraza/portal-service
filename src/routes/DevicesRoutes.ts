@@ -2,10 +2,12 @@
 
 import { Router, type Request, type Response } from "express";
 import { DEVICES, PROJECTS, INFRASTRUCTURE } from "../config.ts";
-import type { DeviceSpecs } from "../types.ts";
+import type { DeviceSpecs, HealthVerdict } from "../types.ts";
 import ServiceRegistryService from "../services/ServiceRegistryService.ts";
 import InfrastructureRegistryService from "../services/InfrastructureRegistryService.ts";
 import DockerStatsService from "../services/DockerStatsService.ts";
+import { refreshContainers } from "../services/health/ContainerDirectory.ts";
+import type { ProbeFields } from "../services/health/ProbeRecord.ts";
 
 const router = Router();
 
@@ -19,6 +21,19 @@ function extractPort(url: string | null | undefined): number | null {
   }
 }
 
+/** What the registry's verdict and last check say of an entry on a device. */
+function healthOf(entry: (HealthVerdict & ProbeFields) | undefined) {
+  return {
+    status: entry?.status ?? "unknown",
+    statusReason: entry?.statusReason ?? null,
+    container: entry?.container ?? null,
+    healthy: entry?.healthy ?? false,
+    responseTimeMs: entry?.responseTimeMs ?? null,
+    error: entry?.error ?? null,
+    checkedAt: entry?.checkedAt ?? null,
+  };
+}
+
 router.get("/", async (_req: Request, res: Response) => {
   // Live hardware specs from each device's Docker Engine — cached, and
   // absent (null) for devices without a reachable Docker API.
@@ -29,6 +44,9 @@ router.get("/", async (_req: Request, res: Response) => {
     // Specs are best-effort decoration — the device list must never fail on them.
   }
 
+  // The same answer as /services: a container stopped since the last health
+  // round shows as stopped now.
+  await refreshContainers();
   const serviceStatusById = new Map(
     ServiceRegistryService.list().map((status) => [status.id, status]),
   );
@@ -40,7 +58,6 @@ router.get("/", async (_req: Request, res: Response) => {
     const hostedServices = Object.entries(PROJECTS)
       .filter(([, service]) => service.device === deviceId)
       .map(([serviceId, service]) => {
-        const status = serviceStatusById.get(serviceId);
         return {
           id: serviceId,
           name: service.name,
@@ -50,10 +67,7 @@ router.get("/", async (_req: Request, res: Response) => {
           visibility: service.visibility,
           dockerProject: service.dockerProject || null,
           deployTier: service.deployTier ?? null,
-          healthy: status?.healthy ?? false,
-          responseTimeMs: status?.responseTimeMs ?? null,
-          error: status?.error ?? null,
-          checkedAt: status?.checkedAt ?? null,
+          ...healthOf(serviceStatusById.get(serviceId)),
         };
       });
 
@@ -70,11 +84,8 @@ router.get("/", async (_req: Request, res: Response) => {
           port: infra.port,
           environment: infra.environment,
           visibility: infra.visibility,
-          healthy: status?.healthy ?? false,
-          responseTimeMs: status?.responseTimeMs ?? null,
+          ...healthOf(status),
           metadata: status?.metadata ?? null,
-          error: status?.error ?? null,
-          checkedAt: status?.checkedAt ?? null,
           isInfrastructure: true,
         };
       });

@@ -47,7 +47,8 @@ export function describeProbeError(error: unknown): string {
   const code = Object.keys(ERROR_CODE_LABELS).find((candidate) =>
     error.message.includes(candidate),
   );
-  return code ? ERROR_CODE_LABELS[code] : error.message;
+  if (code) return ERROR_CODE_LABELS[code];
+  return /\btimed out\b/i.test(error.message) ? "Timeout" : error.message;
 }
 
 /** "Connection refused" → "it refuses connections", to end a sentence with. */
