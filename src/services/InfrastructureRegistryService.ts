@@ -14,6 +14,7 @@ import { refreshContainers } from "./health/ContainerDirectory.ts";
 import {
   currentSurroundings,
   infrastructureSubject,
+  statusesNow,
 } from "./health/HealthSurroundings.ts";
 import {
   judgeHealth,
@@ -196,10 +197,7 @@ const PROBES: Record<string, InfraProbe> = {
 export default class InfrastructureRegistryService {
   /** Every entry's status, judged now from the latest probes and container list. */
   public static list(): InfraStatus[] {
-    const surroundings = currentSurroundings();
-    return Object.entries(INFRASTRUCTURE).map(([id, infra]) =>
-      toStatus(id, infra, surroundings),
-    );
+    return statusesNow(INFRASTRUCTURE, toStatus);
   }
 
   /** Probe every infrastructure entry; concurrent callers share one round. */

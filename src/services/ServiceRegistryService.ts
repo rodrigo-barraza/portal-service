@@ -11,6 +11,7 @@ import { refreshContainers } from "./health/ContainerDirectory.ts";
 import {
   currentSurroundings,
   serviceSubject,
+  statusesNow,
 } from "./health/HealthSurroundings.ts";
 import {
   judgeHealth,
@@ -97,10 +98,7 @@ export default class ServiceRegistryService {
 
   /** Every project's status, judged now from the latest probes and container list. */
   public static list(): ServiceStatus[] {
-    const surroundings = currentSurroundings();
-    return Object.entries(PROJECTS).map(([id, service]) =>
-      toStatus(id, service, surroundings),
-    );
+    return statusesNow(PROJECTS, toStatus);
   }
 
   /**

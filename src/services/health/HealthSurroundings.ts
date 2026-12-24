@@ -62,3 +62,18 @@ export function currentSurroundings(): HealthSurroundings {
     deviceOfHost: (hostname) => deviceByHostname.get(hostname) ?? null,
   };
 }
+
+/** Every registry entry's status, judged now from one look at its surroundings. */
+export function statusesNow<Entry, Status>(
+  registry: Record<string, Entry>,
+  toStatus: (
+    id: string,
+    entry: Entry,
+    surroundings: HealthSurroundings,
+  ) => Status,
+): Status[] {
+  const surroundings = currentSurroundings();
+  return Object.entries(registry).map(([id, entry]) =>
+    toStatus(id, entry, surroundings),
+  );
+}
