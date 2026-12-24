@@ -104,6 +104,38 @@ export let PROJECTS: Record<string, ProjectEntry> = {};
 export let INFRASTRUCTURE: Record<string, InfrastructureEntry> = {};
 export let ANALYTICS_PROPERTIES: AnalyticsProperty[] = [];
 
+function infrastructureOf(
+  registry: VaultRegistry,
+): Record<string, InfrastructureEntry> {
+  const infra: Record<string, InfrastructureEntry> = {};
+
+  const infraTypeLabels: Record<string, string> = {
+    database: "Database",
+    "object-store": "Store",
+    inference: "Inference",
+  };
+
+  for (const item of registry.infrastructure || []) {
+    infra[item.id] = {
+      name: item.label,
+      type: item.type,
+      projectType: infraTypeLabels[item.type] || "Infrastructure",
+      url: item.url || "",
+      port: item.defaultPort || null,
+      healthPath: item.healthPath || null,
+      environment: "Production",
+      visibility: "internal",
+      device: item.device || "synology",
+      domain: item.domain || null,
+      deployTier: item.deployTier ?? 0,
+      watchdog: item.watchdog || null,
+      dependsOn: [],
+    };
+  }
+
+  return infra;
+}
+
 export function initializeRegistry(registry: VaultRegistry) {
   if (!registry || !registry.projects) {
     logger.warn("No registry data — PROJECTS and INFRASTRUCTURE will be empty");
@@ -154,31 +186,7 @@ export function initializeRegistry(registry: VaultRegistry) {
       domain: service.domain || null,
     }));
 
-  const infra: Record<string, InfrastructureEntry> = {};
-
-  const infraTypeLabels: Record<string, string> = {
-    database: "Database",
-    "object-store": "Store",
-    inference: "Inference",
-  };
-
-  for (const item of registry.infrastructure || []) {
-    infra[item.id] = {
-      name: item.label,
-      type: item.type,
-      projectType: infraTypeLabels[item.type] || "Infrastructure",
-      url: item.url || "",
-      port: item.defaultPort || null,
-      healthPath: item.healthPath || null,
-      environment: "Production",
-      visibility: "internal",
-      device: item.device || "synology",
-      domain: item.domain || null,
-      deployTier: item.deployTier ?? 0,
-      dependsOn: [],
-    };
-  }
-
+  const infra = infrastructureOf(registry);
   INFRASTRUCTURE = infra;
 
   const devices: Record<string, DeviceEntry> = {};
@@ -205,6 +213,15 @@ export function initializeRegistry(registry: VaultRegistry) {
 
 // Health check timeout (ms) — how long to wait before marking a service as down
 export const HEALTH_CHECK_TIMEOUT_MS = 3000;
+// Probes in flight at once, services and infrastructure together. Firing
+// all of them at a starved NAS made each one wait on the others and count
+// that wait as the service's own response time.
+export const HEALTH_CHECK_CONCURRENCY = 8;
+// A forced refresh this soon after the last round gets that round's answer.
+export const HEALTH_REFRESH_COOLDOWN_MS = 15_000;
+// Container lists are read every health round, and collected at least that
+// often. One older than three rounds is no longer what runs now.
+export const CONTAINER_LIST_MAX_AGE_MS = 3 * 60_000;
 
 // ── Google Analytics (GA4 Data API) ───────────────────────────
 export const GOOGLE_ANALYTICS_CREDENTIALS =
@@ -242,3 +259,17 @@ export const WATCHDOG_PUSH_GRACE_MS = 4 * 60_000;
 export const WATCHDOG_CONFIRM_DOWN_MS = 90_000;
 // Minimum gap between down alerts for one target — flapping can't spam.
 export const WATCHDOG_ALERT_COOLDOWN_MS = 10 * 60_000;
+// More than half of a device's targets failing within this span is one
+// outage of the device, told in one message.
+export const WATCHDOG_DEVICE_OUTAGE_WINDOW_MS = 10 * 60_000;
+// Services take one health round more than infrastructure to be called
+// down. A confirmed alert waits this long, a round and the pass that reads
+// it, while others on its device are failing too; and for one that began to
+// fail within that time, until it is confirmed or has recovered.
+export const WATCHDOG_DEVICE_HOLD_MS = 90_000;
+// What fails together on one device reports it within seconds. A /fail there
+// is this old before a pass tells of it, so that no pass falls in between.
+export const WATCHDOG_REPORT_SETTLE_MS = 10_000;
+// Most of a device must hold this long before it is called back with some
+// of it still down; with nothing left down it is called back at once.
+export const WATCHDOG_DEVICE_CALM_MS = 5 * 60_000;

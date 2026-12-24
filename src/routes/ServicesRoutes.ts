@@ -9,6 +9,7 @@ import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import ServiceRegistryService from "../services/ServiceRegistryService.ts";
 import InfrastructureRegistryService from "../services/InfrastructureRegistryService.ts";
 import WatchdogService from "../services/WatchdogService.ts";
+import { refreshContainers } from "../services/health/ContainerDirectory.ts";
 import { reloadRegistry } from "../services/RegistryRefreshService.ts";
 import logger from "../utils/logger.ts";
 import { ServiceDependencyEnricher } from "./helpers/ServiceDependencyEnricher.ts";
@@ -34,12 +35,17 @@ function withWatchdogState<Item extends object>(item: Item, stateId: string) {
 }
 
 async function servicesResponse(refresh: boolean) {
-  const [services, infrastructure] = refresh
-    ? await Promise.all([
-        ServiceRegistryService.checkAll(),
-        InfrastructureRegistryService.checkAll(),
-      ])
-    : [ServiceRegistryService.list(), InfrastructureRegistryService.list()];
+  if (refresh) {
+    await Promise.all([
+      ServiceRegistryService.refresh(),
+      InfrastructureRegistryService.refresh(),
+    ]);
+  }
+  // A container seen to have stopped since the last round shows as stopped
+  // now, not at the next round.
+  await refreshContainers();
+  const services = ServiceRegistryService.list();
+  const infrastructure = InfrastructureRegistryService.list();
 
   const enriched = ServiceDependencyEnricher.enrich(services, infrastructure);
   return {

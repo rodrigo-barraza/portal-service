@@ -31,10 +31,12 @@ import InfrastructureRegistryService from "./services/InfrastructureRegistryServ
 import ContainerMetricsService from "./services/ContainerMetricsService.ts";
 import DockerStatsService from "./services/DockerStatsService.ts";
 import WatchdogService from "./services/WatchdogService.ts";
+import { closeProbeClient } from "./services/health/InfrastructureProbes.ts";
 import ScreenshotService from "./services/ScreenshotService.ts";
 import GoogleAnalyticsService from "./services/GoogleAnalyticsService.ts";
 import GoogleCloudUsageService from "./services/GoogleCloudUsageService.ts";
 import { reloadRegistry } from "./services/RegistryRefreshService.ts";
+import type { HealthVerdict } from "./types.ts";
 
 // Routes
 import healthRouter from "./routes/HealthRoutes.ts";
@@ -187,6 +189,13 @@ function checkRegistryHealth(): Promise<unknown> {
   });
 }
 
+/** "47/48", counting only what can be checked at all. */
+function healthyShare(statuses: HealthVerdict[]): string {
+  const monitored = statuses.filter(({ status }) => status !== "unmonitored");
+  const healthy = monitored.filter(({ status }) => status === "healthy");
+  return `${healthy.length}/${monitored.length}`;
+}
+
 /** Deferred recovery: vault had no registry at boot — keep retrying until it does. */
 function scheduleDeferredRegistryRecovery(): void {
   const DEFERRED_INTERVAL_MS = 10_000;
@@ -228,7 +237,12 @@ function scheduleDeferredRegistryRecovery(): void {
 (async () => {
   // Connect to MongoDB
   await MongoWrapper.createClient(String(MONGO_DB_NAME), String(MONGO_URI));
-  registerCleanup(async () => MongoWrapper.closeAll());
+  // Cleanups run side by side, so the watchdog's last save has to be this
+  // one's first step.
+  registerCleanup(async () => {
+    await WatchdogService.shutdown();
+    await MongoWrapper.closeAll();
+  });
 
   // Read-only connections to sibling databases for the External APIs
   // dashboard (prism LLM request log + tools-service usage buckets).
@@ -263,17 +277,11 @@ function scheduleDeferredRegistryRecovery(): void {
     InfrastructureRegistryService.checkAll(),
   ])
     .then(([serviceResults, infraResults]) => {
-      const serviceHealthyCount = serviceResults.filter(
-        (result) => result.healthy,
-      ).length;
-      const infraHealthyCount = infraResults.filter(
-        (result) => result.healthy,
-      ).length;
       logger.info(
-        `[ServiceRegistry] ${serviceHealthyCount}/${serviceResults.length} services healthy`,
+        `[ServiceRegistry] ${healthyShare(serviceResults)} services healthy`,
       );
       logger.info(
-        `[InfraRegistry] ${infraHealthyCount}/${infraResults.length} infrastructure healthy`,
+        `[InfraRegistry] ${healthyShare(infraResults)} infrastructure healthy`,
       );
     })
     .catch((error: unknown) => {
@@ -286,7 +294,7 @@ function scheduleDeferredRegistryRecovery(): void {
     MILLISECONDS_PER_MINUTE,
   );
   registerCleanup(() => clearInterval(healthCheckTimer));
-  registerCleanup(() => InfrastructureRegistryService.closeHealthCheckClient());
+  registerCleanup(closeProbeClient);
 
   // Docker stats ring buffer (+ persisted metrics every 30s)
   DockerStatsService.startCollector();
@@ -294,6 +302,8 @@ function scheduleDeferredRegistryRecovery(): void {
 
   // Watchdog: turn the health caches + push heartbeats into Discord
   // alerts on sustained state transitions (see WatchdogService).
+  // Its saved state is read back first, ahead of any heartbeat.
+  void WatchdogService.restore();
   const watchdogTimer = setInterval(() => {
     WatchdogService.evaluate().catch((error: unknown) => {
       logger.error(`[Watchdog] Evaluation failed: ${getErrorMessage(error)}`);

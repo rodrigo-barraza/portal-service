@@ -1,41 +1,60 @@
 import { sleep } from "@rodrigo-barraza/utilities-library";
 import type { ProjectEntry, ServiceStatus } from "../types.ts";
-import { PROJECTS, HEALTH_CHECK_TIMEOUT_MS } from "../config.ts";
+import {
+  PROJECTS,
+  HEALTH_CHECK_TIMEOUT_MS,
+  HEALTH_REFRESH_COOLDOWN_MS,
+} from "../config.ts";
 import logger from "../utils/logger.ts";
 import { DeviceResolver } from "../utils/DeviceResolver.ts";
+import { probeBesideContainers } from "./health/ContainerDirectory.ts";
+import {
+  currentSurroundings,
+  serviceSubject,
+  statusesNow,
+} from "./health/HealthSurroundings.ts";
+import {
+  notProbedReason,
+  type HealthSubject,
+  type HealthSurroundings,
+} from "./health/HealthVerdict.ts";
+import { describeProbeError } from "./health/ProbeError.ts";
+import { runProbe } from "./health/ProbeLimiter.ts";
+import {
+  failedProbe,
+  healthFields,
+  isSameContainer,
+  recordProbe,
+  type ProbeRecord,
+  type ProbeResult,
+} from "./health/ProbeRecord.ts";
 
-const ERROR_CODE_LABELS: Record<string, string> = {
-  ECONNREFUSED: "Connection refused",
-  EHOSTUNREACH: "Host unreachable",
-  ENETUNREACH: "Network unreachable",
-  ECONNRESET: "Connection reset",
-  ETIMEDOUT: "Connection timed out",
-  ENOTFOUND: "DNS lookup failed",
-  EPIPE: "Broken pipe",
-};
-
-type ProbeFields = Pick<
-  ServiceStatus,
-  "healthy" | "responseTimeMs" | "metadata" | "error" | "checkedAt"
->;
-
-const statusCache = new Map<string, ServiceStatus>();
+const probes = new Map<string, ProbeRecord>();
 
 // Consecutive fully-failed check rounds per service, used to debounce
-// healthy→down transitions (see _checkService).
+// healthy→down transitions (see _confirmed).
 const consecutiveFailedRounds = new Map<string, number>();
 
+// The projects the last round showed as healthy. Not every address that
+// answered counts: another project may have been the one behind it.
+let shownHealthy = new Set<string>();
+
 let roundInflight: Promise<ServiceStatus[]> | null = null;
+let lastRoundEndedAtMs = 0;
 let recheckTimer: ReturnType<typeof setTimeout> | null = null;
 
 // A container action settles a few seconds after Docker acknowledges it.
 const POST_ACTION_RECHECK_DELAY_MS = 3_000;
 
-/** A project's registry fields, plus the outcome of its latest probe. */
+function healthTarget(service: ProjectEntry): string {
+  return `${service.url}${service.healthPath || "/"}`;
+}
+
+/** A project's registry fields, its latest probe, and the verdict on both. */
 function toStatus(
   id: string,
   service: ProjectEntry,
-  probe: ProbeFields,
+  surroundings: HealthSurroundings,
 ): ServiceStatus {
   return {
     id,
@@ -62,7 +81,12 @@ function toStatus(
     // Lets the client open the project's Web Analytics tab without a
     // second lookup against /google-analytics/properties.
     analyticsPropertyId: service.analyticsPropertyId,
-    ...probe,
+    ...healthFields(
+      serviceSubject(id, service),
+      healthTarget(service),
+      probes.get(id),
+      surroundings,
+    ),
   };
 }
 
@@ -73,18 +97,9 @@ export default class ServiceRegistryService {
   // exhausted each round) before it is reported as down.
   public static UNHEALTHY_AFTER_ROUNDS = 2;
 
+  /** Every project's status, judged now from the latest probes and container list. */
   public static list(): ServiceStatus[] {
-    return Object.entries(PROJECTS).map(
-      ([id, service]) =>
-        statusCache.get(id) ??
-        toStatus(id, service, {
-          healthy: false,
-          responseTimeMs: null,
-          metadata: null,
-          error: "Not yet checked",
-          checkedAt: null,
-        }),
-    );
+    return statusesNow(PROJECTS, toStatus);
   }
 
   /**
@@ -96,8 +111,23 @@ export default class ServiceRegistryService {
   public static checkAll(): Promise<ServiceStatus[]> {
     roundInflight ??= ServiceRegistryService._runRound().finally(() => {
       roundInflight = null;
+      lastRoundEndedAtMs = Date.now();
     });
     return roundInflight;
+  }
+
+  /**
+   * A round on a caller's request (`?refresh=true`): joins the running one,
+   * and answers from the last one while that is still fresh, so no number
+   * of open pages makes the service probe more than every 15 seconds.
+   */
+  public static async refresh(): Promise<ServiceStatus[]> {
+    if (
+      !roundInflight &&
+      Date.now() - lastRoundEndedAtMs < HEALTH_REFRESH_COOLDOWN_MS
+    )
+      return ServiceRegistryService.list();
+    return ServiceRegistryService.checkAll();
   }
 
   /**
@@ -117,159 +147,169 @@ export default class ServiceRegistryService {
 
   private static async _runRound(): Promise<ServiceStatus[]> {
     const projects = Object.entries(PROJECTS);
-    const results = await Promise.all(
-      projects.map(([id, service]) =>
-        ServiceRegistryService._checkService(id, service),
+    const surroundings = currentSurroundings();
+    const probed = projects.filter(
+      ([id, service]) =>
+        notProbedReason(serviceSubject(id, service), surroundings) === null,
+    );
+
+    const checked = await probeBesideContainers(() =>
+      Promise.all(
+        probed.map(async ([id, service]) => ({
+          subject: serviceSubject(id, service),
+          target: healthTarget(service),
+          result: await ServiceRegistryService._checkService(service),
+        })),
       ),
     );
 
-    // Projects dropped from the registry leave no cached state behind.
-    const liveIds = new Set(projects.map(([id]) => id));
-    for (const id of statusCache.keys()) {
-      if (!liveIds.has(id)) statusCache.delete(id);
+    // Projects dropped from the registry, or no longer probed, leave no
+    // cached state behind.
+    const previous = new Map(probes);
+    probes.clear();
+    const round = { before: surroundings, beside: currentSurroundings() };
+    for (const { subject, target, result } of checked) {
+      const record = recordProbe(subject, target, result, round);
+      probes.set(
+        subject.id,
+        ServiceRegistryService._confirmed(
+          subject,
+          record,
+          previous.get(subject.id),
+        ),
+      );
     }
     for (const id of consecutiveFailedRounds.keys()) {
-      if (!liveIds.has(id)) consecutiveFailedRounds.delete(id);
+      if (!probes.has(id)) consecutiveFailedRounds.delete(id);
     }
 
-    for (const status of results) {
-      statusCache.set(status.id, status);
-    }
-    return results;
+    const statuses = ServiceRegistryService.list();
+    shownHealthy = new Set(
+      statuses
+        .filter(({ status }) => status === "healthy")
+        .map((status) => status.id),
+    );
+    return statuses;
   }
 
-  public static async _checkService(
-    id: string,
+  private static async _checkService(
     service: ProjectEntry,
-  ): Promise<ServiceStatus> {
-    if (!service.url) {
-      return toStatus(id, service, {
-        healthy: false,
-        responseTimeMs: null,
-        metadata: null,
-        error: "No URL configured",
-        checkedAt: new Date().toISOString(),
-      });
-    }
-
-    const maxAttempts = 1 + ServiceRegistryService.HEALTH_CHECK_RETRIES;
-    let lastResult: ServiceStatus | null = null;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (attempt > 1) {
-        await sleep(ServiceRegistryService.HEALTH_CHECK_RETRY_DELAY_MS);
-      }
-
-      lastResult = await ServiceRegistryService._attemptHealthCheck(
-        id,
-        service,
-      );
-
-      if (lastResult.healthy) {
-        consecutiveFailedRounds.delete(id);
-        if (attempt > 1) {
-          logger.info(
-            `[ServiceRegistry] ${service.name} recovered on retry ${attempt - 1}`,
-          );
-        }
-        return lastResult;
+  ): Promise<ProbeResult> {
+    let result = await ServiceRegistryService._attemptHealthCheck(service);
+    for (
+      let retry = 1;
+      !result.fields.healthy &&
+      retry <= ServiceRegistryService.HEALTH_CHECK_RETRIES;
+      retry++
+    ) {
+      await sleep(ServiceRegistryService.HEALTH_CHECK_RETRY_DELAY_MS);
+      result = await ServiceRegistryService._attemptHealthCheck(service);
+      if (result.fields.healthy) {
+        logger.info(
+          `[ServiceRegistry] ${service.name} recovered on retry ${retry}`,
+        );
       }
     }
 
-    // Debounce healthy→down: one bad round (e.g. a host-wide stall that
-    // times out every probe at once) keeps the last healthy status; only
-    // UNHEALTHY_AFTER_ROUNDS consecutive failed rounds flip the flag.
+    return result;
+  }
+
+  /**
+   * Debounce healthy→down: one bad round (e.g. a host-wide stall that times
+   * out every probe at once) keeps the last healthy status; only
+   * UNHEALTHY_AFTER_ROUNDS consecutive failed rounds flip the flag. What
+   * another container answered holds nothing up.
+   */
+  private static _confirmed(
+    { id, name }: HealthSubject,
+    record: ProbeRecord,
+    previous: ProbeRecord | undefined,
+  ): ProbeRecord {
+    const { fields } = record;
+    if (fields.healthy) {
+      consecutiveFailedRounds.delete(id);
+      return record;
+    }
+
     const failedRounds = (consecutiveFailedRounds.get(id) || 0) + 1;
     consecutiveFailedRounds.set(id, failedRounds);
-
-    const previous = statusCache.get(id);
     if (
-      previous?.healthy &&
-      failedRounds < ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS
-    ) {
-      logger.warn(
-        `[ServiceRegistry] ${service.name} failed round ${failedRounds}/${ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS} (${lastResult?.error}) — holding healthy until confirmed`,
-      );
-      return {
-        ...previous,
-        error: `Unconfirmed failure (${failedRounds}/${ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS}): ${lastResult?.error}`,
-        checkedAt: lastResult?.checkedAt ?? previous.checkedAt,
-      };
-    }
+      !previous ||
+      !shownHealthy.has(id) ||
+      previous.target !== record.target ||
+      !isSameContainer(previous.origin, record.origin) ||
+      failedRounds >= ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS
+    )
+      return record;
 
-    return lastResult!;
+    const count = `${failedRounds}/${ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS}`;
+    logger.warn(
+      `[ServiceRegistry] ${name} failed round ${count} (${fields.error}) — holding healthy until confirmed`,
+    );
+    return {
+      ...record,
+      fields: {
+        ...fields,
+        healthy: true,
+        metadata: previous.fields.metadata,
+        error: `Unconfirmed failure (${count}): ${fields.error}`,
+      },
+    };
   }
 
-  public static async _attemptHealthCheck(
-    id: string,
+  public static _attemptHealthCheck(
     service: ProjectEntry,
-  ): Promise<ServiceStatus> {
-    const start = Date.now();
+  ): Promise<ProbeResult> {
     const healthUrl = DeviceResolver.toLocalHealthUrl(
-      `${service.url}${service.healthPath || "/"}`,
+      healthTarget(service),
       service.device,
     );
 
-    try {
-      // One deadline for headers AND body — a server that sends headers
-      // then stalls the body can't hang the round (and with it every
-      // caller sharing the in-flight round).
-      const response = await fetch(healthUrl, {
-        signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
-        headers: { Accept: "application/json" },
-      });
-      const responseTimeMs = Date.now() - start;
-
-      let metadata: Record<string, unknown> | null = null;
+    return runProbe(async () => {
+      const sentAtMs = Date.now();
       try {
-        metadata = (await response.json()) as Record<string, unknown>;
-      } catch {
-        // Not all services return JSON at their health path
-      }
+        // One deadline for headers AND body — a server that sends headers
+        // then stalls the body can't hang the round (and with it every
+        // caller sharing the in-flight round).
+        const response = await fetch(healthUrl, {
+          signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
+          headers: { Accept: "application/json" },
+        });
+        const responseTimeMs = Date.now() - sentAtMs;
 
-      return toStatus(id, service, {
-        healthy: response.ok,
-        responseTimeMs,
-        metadata,
-        error: response.ok ? null : `HTTP ${response.status}`,
-        checkedAt: new Date().toISOString(),
-      });
-    } catch (error: unknown) {
-      const errorDetail = ServiceRegistryService._extractErrorDetail(error);
-      logger.warn(
-        `[ServiceRegistry] ${service.name} unreachable: ${errorDetail}`,
-      );
-      return toStatus(id, service, {
-        healthy: false,
-        responseTimeMs: Date.now() - start,
-        metadata: null,
-        error: errorDetail,
-        checkedAt: new Date().toISOString(),
-      });
-    }
+        let metadata: Record<string, unknown> | null = null;
+        try {
+          metadata = (await response.json()) as Record<string, unknown>;
+        } catch {
+          // Not all services return JSON at their health path
+        }
+
+        return {
+          sentAtMs,
+          fields: {
+            healthy: response.ok,
+            responseTimeMs: response.ok ? responseTimeMs : null,
+            metadata,
+            error: response.ok ? null : `HTTP ${response.status}`,
+            checkedAt: new Date().toISOString(),
+          },
+        };
+      } catch (error: unknown) {
+        const errorDetail = describeProbeError(error);
+        logger.warn(
+          `[ServiceRegistry] ${service.name} unreachable: ${errorDetail}`,
+        );
+        return { sentAtMs, fields: failedProbe(errorDetail) };
+      }
+    });
   }
 
-  public static _extractErrorDetail(error: unknown): string {
-    if (!(error instanceof Error)) return String(error);
-    if (error.name === "AbortError" || error.name === "TimeoutError")
-      return "Timeout";
-
-    // fetch wraps the socket error: TypeError("fetch failed", { cause })
-    let current: unknown = error;
-    while (current && typeof current === "object" && "cause" in current) {
-      const cause = (current as { cause: unknown }).cause;
-      if (cause && typeof cause === "object") {
-        const causeObject = cause as { code?: string; message?: string };
-        if (causeObject.code) {
-          return (
-            ERROR_CODE_LABELS[causeObject.code] ||
-            `${causeObject.code}: ${causeObject.message || error.message}`
-          );
-        }
-      }
-      current = cause;
-    }
-
-    return error.message;
+  /** Test hook — forgets every probe and round. */
+  public static _resetForTests(): void {
+    probes.clear();
+    consecutiveFailedRounds.clear();
+    shownHealthy.clear();
+    roundInflight = null;
+    lastRoundEndedAtMs = 0;
   }
 }

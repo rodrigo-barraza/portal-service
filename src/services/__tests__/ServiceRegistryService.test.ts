@@ -1,0 +1,208 @@
+// ─── Registry health rounds ─────────────────────────────────
+// How probes are sent: a bounded number at once, each with its own clock,
+// one shared round, and no round at all for a refresh asked too soon.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { initializeRegistry } from "../../config.ts";
+import type { VaultRegistry } from "../../types.ts";
+
+vi.mock("../DockerStatsService.ts", () => ({
+  default: { getAll: async () => [], getDeviceReadings: () => [] },
+}));
+
+const { default: ServiceRegistryService } =
+  await import("../ServiceRegistryService.ts");
+const { default: InfrastructureRegistryService } =
+  await import("../InfrastructureRegistryService.ts");
+
+const DEVICES: VaultRegistry["devices"] = [
+  { id: "synology", label: "NAS", type: "NAS", hostname: "10.9.9.2" },
+  { id: "desk", label: "Desk", type: "Desktop", hostname: "10.9.9.3" },
+];
+
+function register(
+  projects: VaultRegistry["projects"],
+  infrastructure: VaultRegistry["infrastructure"] = [],
+) {
+  initializeRegistry({ projects, infrastructure, devices: DEVICES });
+}
+
+function project(id: string, url?: string, extra = {}) {
+  return { id, label: id, url, dockerProject: id, ...extra };
+}
+
+const fetchMock = vi.fn();
+
+beforeEach(() => {
+  ServiceRegistryService._resetForTests();
+  InfrastructureRegistryService._resetForTests();
+  ServiceRegistryService.HEALTH_CHECK_RETRY_DELAY_MS = 0;
+  fetchMock.mockReset();
+  fetchMock.mockImplementation(async () => Response.json({ status: "ok" }));
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("a health round", () => {
+  it("sends at most 8 probes at once and does not count the queue as response time", async () => {
+    vi.useFakeTimers();
+    let active = 0;
+    let peak = 0;
+    fetchMock.mockImplementation(async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      active--;
+      return Response.json({});
+    });
+    register(
+      Array.from({ length: 40 }, (_, index) =>
+        project(`s${index}`, `http://10.9.9.2:${5000 + index}`),
+      ),
+    );
+
+    const round = ServiceRegistryService.checkAll();
+    await vi.advanceTimersByTimeAsync(100);
+    const statuses = await round;
+    expect(peak).toBe(8);
+    expect(statuses.every((status) => status.healthy)).toBe(true);
+    // Five batches of 20 ms: the last probes waited 80 ms for a slot
+    expect(new Set(statuses.map((status) => status.responseTimeMs))).toEqual(
+      new Set([20]),
+    );
+  });
+
+  it("never probes what has no address or only its own machine reaches", async () => {
+    register([
+      project("a-library", undefined, {
+        projectType: "Library",
+        dockerProject: undefined,
+      }),
+      project("tower-service", "http://localhost:5619", {
+        device: "desk",
+        dockerProject: undefined,
+      }),
+      project("notes-service", "http://10.9.9.2:5612"),
+    ]);
+
+    const statuses = await ServiceRegistryService.checkAll();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(
+      statuses.map(({ id, status, healthy, checkedAt }) => [
+        id,
+        status,
+        healthy,
+        checkedAt === null,
+      ]),
+    ).toEqual([
+      ["a-library", "unmonitored", false, true],
+      ["tower-service", "unmonitored", false, true],
+      ["notes-service", "healthy", true, false],
+    ]);
+  });
+
+  it("reports no response time for a failed check, and confirms a failure before calling it down", async () => {
+    register([project("notes-service", "http://10.9.9.2:5612")]);
+    await ServiceRegistryService.checkAll();
+
+    fetchMock.mockImplementation(async () => new Response("", { status: 502 }));
+    const [held] = await ServiceRegistryService.checkAll();
+    expect(held).toMatchObject({
+      status: "healthy",
+      healthy: true,
+      responseTimeMs: null,
+      statusReason: "It missed its last check and is being checked again",
+    });
+    const [down] = await ServiceRegistryService.checkAll();
+    expect(down).toMatchObject({
+      status: "down",
+      healthy: false,
+      responseTimeMs: null,
+      statusReason: "It answers with an error (HTTP 502)",
+    });
+  });
+
+  it("forgets an answer when the registry moves the address", async () => {
+    register([project("notes-service", "http://10.9.9.2:5612")]);
+    await ServiceRegistryService.checkAll();
+    register([project("notes-service", "http://10.9.9.3:5612")]);
+    expect(ServiceRegistryService.list()[0].status).toBe("unknown");
+  });
+});
+
+describe("refresh", () => {
+  it("joins a running round and answers from a fresh one", async () => {
+    register([project("notes-service", "http://10.9.9.2:5612")]);
+    await Promise.all([
+      ServiceRegistryService.checkAll(),
+      ServiceRegistryService.refresh(),
+      ServiceRegistryService.refresh(),
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const cached = await ServiceRegistryService.refresh();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cached[0].status).toBe("healthy");
+
+    vi.useFakeTimers({ now: Date.now() + 16_000, toFake: ["Date"] });
+    await ServiceRegistryService.refresh();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("infrastructure", () => {
+  it("asks an unfamiliar type over HTTP when it names a health path, and says so when it can't be checked", async () => {
+    register(
+      [project("notes-service", "http://10.9.9.2:5612")],
+      [
+        {
+          id: "mail",
+          label: "Mail",
+          type: "mail",
+          url: "http://10.9.9.2:8025",
+          healthPath: "/livez",
+        },
+        {
+          id: "queue",
+          label: "Queue",
+          type: "queue",
+          url: "http://10.9.9.2:6000",
+        },
+      ],
+    );
+    const [mail, queue] = await InfrastructureRegistryService.checkAll();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://10.9.9.2:8025/livez",
+      expect.anything(),
+    );
+    expect(mail.status).toBe("healthy");
+    expect(queue).toMatchObject({
+      status: "unmonitored",
+      statusReason:
+        'Nothing here knows how to check infrastructure of type "queue"',
+    });
+  });
+
+  it("maps watchdog from the registry", async () => {
+    fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+    register(
+      [project("notes-service", "http://10.9.9.2:5612")],
+      [
+        {
+          id: "lm-studio",
+          label: "LM Studio",
+          type: "inference",
+          url: "http://10.9.9.3:1234",
+          device: "desk",
+          watchdog: "off",
+        },
+      ],
+    );
+    const [studio] = await InfrastructureRegistryService.checkAll();
+    expect(studio.status).toBe("unmonitored");
+  });
+});

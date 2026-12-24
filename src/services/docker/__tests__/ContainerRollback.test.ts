@@ -71,12 +71,12 @@ function resetEngine(originalIsRunning = true): void {
 }
 
 const held: string[] = [];
-const rollback = () =>
+const rollback = (timing = QUICK) =>
   rollbackToPreviousImage(
     device,
     NAME,
     { id: original.id, name: NAME },
-    { hold: (reference) => held.push(reference), timing: QUICK },
+    { hold: (reference) => held.push(reference), timing },
   );
 const replacement = () => engine.containers.find((one) => one !== original)!;
 /** Whether a call is about the replacement, and not about the original. */
@@ -212,7 +212,9 @@ describe("a rollback that works", () => {
       // Later than a container without a check is watched for
       if (++looks === 10) added.health = "healthy";
     };
-    await expect(rollback()).resolves.toMatch(/^Rolled back/);
+    // The looks decide when it is over, so a slow machine gets its time.
+    const patient = { ...QUICK, healthLimitMs: 60_000 };
+    await expect(rollback(patient)).resolves.toMatch(/^Rolled back/);
     expect(looks).toBe(10);
     expect(engine.containers).toHaveLength(1);
   });

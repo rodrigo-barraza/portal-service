@@ -228,6 +228,8 @@ export interface InfrastructureEntry {
   device: string;
   domain: string | null;
   deployTier: number;
+  /** "off" = never alerted on (it is still probed and shown); null/absent = alerted on. */
+  watchdog?: string | null;
   dependsOn: DependencyRef[];
 }
 
@@ -303,6 +305,7 @@ export interface VaultRegistryInfra {
   device?: string;
   domain?: string;
   deployTier?: number;
+  watchdog?: string;
 }
 
 export interface VaultRegistryDevice {
@@ -319,7 +322,38 @@ export interface VaultRegistryDevice {
 
 // ── Service Status ─────────────────────────────────────────────
 
-export interface ServiceStatus {
+/**
+ * - `unknown`: not checked yet, or two entries share an address and
+ *   nothing says which of them answers.
+ * - `unmonitored`: nothing can or should check it (a library, an address
+ *   only its own machine reaches), so it is neither up nor down.
+ */
+export type HealthStatus = "healthy" | "down" | "unknown" | "unmonitored";
+
+/** The container behind a registry entry, as the entry's own device reports it. */
+export interface HealthContainer {
+  name: string;
+  /** Registry id of the device ("synology"), as in ContainerStats. */
+  device: string;
+  state: string;
+  status: string;
+  health: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  exitCode: number | null;
+  protected: boolean;
+  /** Its device's Docker hasn't been read for a while, so this may be out of date. */
+  stale: boolean;
+}
+
+export interface HealthVerdict {
+  status: HealthStatus;
+  /** Plain words for anything but an ordinary healthy answer. */
+  statusReason: string | null;
+  container: HealthContainer | null;
+}
+
+export interface ServiceStatus extends HealthVerdict {
   id: string;
   name: string;
   url: string;
@@ -347,7 +381,7 @@ export interface ServiceStatus {
   checkedAt: string | null;
 }
 
-export interface InfraStatus {
+export interface InfraStatus extends HealthVerdict {
   id: string;
   name: string;
   type: string;

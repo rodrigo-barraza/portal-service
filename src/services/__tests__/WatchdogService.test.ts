@@ -1,50 +1,30 @@
 // ─── WatchdogService state-machine tests ────────────────────
 // Exercises the dead-man's-switch + alerting logic with injected deps —
-// no Express, registries, or webhooks. Scenarios mirror the production
-// failure modes: heartbeat silence, explicit /fail reports, sustained
-// pull failures, blips that must NOT page, and flap cooldown.
+// no Express, registries, Mongo or webhooks. Scenarios mirror the
+// production failure modes: heartbeat silence, explicit /fail reports,
+// sustained pull failures, blips that must NOT page, and flap cooldown.
+// Refusals and restarts are in WatchdogDelivery.test.ts, whole machines in
+// WatchdogDevices.test.ts.
 
 import { describe, it, expect, beforeEach } from "vitest";
-import WatchdogService, { packAlertMessages } from "../WatchdogService.ts";
-
-const MINUTE = 60_000;
-const T0 = 1_000_000_000;
-
-interface PullTarget {
-  id: string;
-  name: string;
-  kind: "service" | "infrastructure";
-  healthy: boolean | null;
-  reason: string | null;
-}
-
-function setup(
-  options: {
-    pushTargets?: Array<{ id: string; name: string }>;
-    pullTargets?: PullTarget[];
-  } = {},
-) {
-  const alerts: string[] = [];
-  const pullTargets: PullTarget[] = options.pullTargets ?? [];
-  WatchdogService.deps = {
-    getPullTargets: () => pullTargets,
-    getPushTargetIds: () => options.pushTargets ?? [],
-    sendAlert: async (message: string) => {
-      alerts.push(message);
-    },
-    pushGraceMs: 4 * MINUTE,
-    confirmDownMs: 90_000,
-    alertCooldownMs: 10 * MINUTE,
-  };
-  return { alerts, pullTargets };
-}
+import WatchdogService from "../WatchdogService.ts";
+import {
+  MINUTE,
+  NAS,
+  setup,
+  T0,
+  target,
+  type PullTarget,
+} from "./watchdogHarness.ts";
 
 beforeEach(() => {
   WatchdogService._resetForTests();
 });
 
 describe("push heartbeats", () => {
-  const PUSH = { pushTargets: [{ id: "lupos-bot", name: "Lupos Bot" }] };
+  const PUSH = {
+    pushTargets: [{ id: "lupos-bot", name: "Lupos Bot", device: NAS }],
+  };
 
   it("rejects heartbeats from unregistered projects", () => {
     setup(PUSH);
@@ -67,6 +47,7 @@ describe("push heartbeats", () => {
   it("alerts once when heartbeats go silent past the grace window, then recovers", async () => {
     const { alerts } = setup(PUSH);
     WatchdogService.recordHeartbeat("lupos-bot", { nowMs: T0 });
+    await WatchdogService.settled();
     expect(WatchdogService.getState("lupos-bot")?.status).toBe("up");
 
     // Within grace — quiet
@@ -83,6 +64,7 @@ describe("push heartbeats", () => {
 
     // Heartbeat returns — one recovery alert
     WatchdogService.recordHeartbeat("lupos-bot", { nowMs: T0 + 20 * MINUTE });
+    await WatchdogService.settled();
     expect(alerts).toHaveLength(2);
     expect(alerts[1]).toContain("recovered");
     expect(WatchdogService.getState("lupos-bot")?.status).toBe("up");
@@ -96,6 +78,7 @@ describe("push heartbeats", () => {
       reason: "reply queue wedged: no progress for 320s",
       nowMs: T0 + MINUTE,
     });
+    await WatchdogService.settled();
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toContain("reply queue wedged");
 
@@ -105,10 +88,12 @@ describe("push heartbeats", () => {
       reason: "reply queue wedged: no progress for 380s",
       nowMs: T0 + 2 * MINUTE,
     });
+    await WatchdogService.settled();
     expect(alerts).toHaveLength(1);
 
     // Success ping clears it
     WatchdogService.recordHeartbeat("lupos-bot", { nowMs: T0 + 3 * MINUTE });
+    await WatchdogService.settled();
     expect(alerts).toHaveLength(2);
     expect(alerts[1]).toContain("recovered");
   });
@@ -122,6 +107,7 @@ describe("pull targets", () => {
           id: "notes-service",
           name: "Notes",
           kind: "service",
+          device: null,
           healthy: null,
           reason: null,
         },
@@ -139,6 +125,7 @@ describe("pull targets", () => {
           id: "notes-service",
           name: "Notes",
           kind: "service",
+          device: null,
           healthy: true,
           reason: null,
         },
@@ -163,6 +150,7 @@ describe("pull targets", () => {
           id: "notes-service",
           name: "Notes",
           kind: "service",
+          device: null,
           healthy: false,
           reason: "HTTP 502",
         },
@@ -187,6 +175,7 @@ describe("pull targets", () => {
           id: "notes-service",
           name: "Notes",
           kind: "service",
+          device: null,
           healthy: false,
           reason: "HTTP 502",
         },
@@ -217,6 +206,7 @@ describe("pull targets", () => {
           id: "infra:mongodb",
           name: "MongoDB",
           kind: "infrastructure",
+          device: null,
           healthy: false,
           reason: "connect ECONNREFUSED",
         },
@@ -238,6 +228,7 @@ describe("host-wide outages", () => {
         id: `service-${index}`,
         name: `Service ${index}`,
         kind: "service" as const,
+        device: null,
         healthy: false,
         reason: "Timeout",
       }),
@@ -267,6 +258,7 @@ describe("registry changes", () => {
         id: "old-service",
         name: "Old",
         kind: "service",
+        device: null,
         healthy: false,
         reason: "HTTP 502",
       },
@@ -282,18 +274,92 @@ describe("registry changes", () => {
   });
 });
 
-describe("packAlertMessages", () => {
-  it("fills messages up to the limit and splits beyond it", () => {
-    expect(packAlertMessages(["a", "b", "c"], 10)).toEqual(["a\nb\nc"]);
-    expect(packAlertMessages(["aaaa", "bbbb", "cccc"], 9)).toEqual([
-      "aaaa\nbbbb",
-      "cccc",
-    ]);
+describe("since when it is down", () => {
+  it("takes the container's own word, and still waits out the confirmation", async () => {
+    const { alerts, pullTargets } = setup({
+      pullTargets: [
+        target("qbittorrent", false, { downSinceMs: T0 - 3 * 86_400_000 }),
+      ],
+    });
+    await WatchdogService.evaluate(T0);
+    expect(alerts).toEqual([]);
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+    expect(alerts).toHaveLength(1);
+    pullTargets[0].healthy = true;
+    await WatchdogService.evaluate(T0 + 3 * MINUTE);
+    expect(alerts[1]).toContain("recovered after 3d");
+  });
+});
+
+describe("without a current observation", () => {
+  it("does not page for the address a target had before", async () => {
+    const { alerts, pullTargets } = setup({
+      pullTargets: [target("notes-service", false)],
+    });
+    await WatchdogService.evaluate(T0);
+    pullTargets[0].healthy = null;
+    await WatchdogService.evaluate(T0 + MINUTE);
+    await WatchdogService.evaluate(T0 + 5 * MINUTE);
+    expect(alerts).toEqual([]);
+
+    // The new address fails too: confirmed anew, from its own first failure
+    pullTargets[0].healthy = false;
+    await WatchdogService.evaluate(T0 + 6 * MINUTE);
+    expect(alerts).toEqual([]);
+    await WatchdogService.evaluate(T0 + 8 * MINUTE);
+    expect(alerts).toHaveLength(1);
   });
 
-  it("clips a single overlong line", () => {
-    const [message] = packAlertMessages(["x".repeat(50)], 10);
-    expect(message).toHaveLength(10);
-    expect(message.endsWith("…")).toBe(true);
+  it("neither forgets an outage it told nor calls it over", async () => {
+    const { alerts, pullTargets } = setup({
+      pullTargets: [target("notes-service", false)],
+    });
+    await WatchdogService.evaluate(T0);
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+    pullTargets[0].healthy = null;
+    await WatchdogService.evaluate(T0 + 20 * MINUTE);
+    expect(alerts).toHaveLength(1);
+    pullTargets[0].healthy = true;
+    await WatchdogService.evaluate(T0 + 30 * MINUTE);
+    expect(alerts[1]).toBe("🟢 **notes-service** recovered after 30m");
+  });
+});
+
+describe("a change of mode", () => {
+  it("does not hold a pull failure against a pusher that never beat", async () => {
+    const pushTargets = [{ id: "notes-service", name: "Notes", device: null }];
+    const { alerts, pullTargets } = setup({
+      pullTargets: [target("notes-service", false)],
+    });
+    await WatchdogService.evaluate(T0);
+
+    pullTargets.length = 0;
+    WatchdogService.deps.getPushTargetIds = () => pushTargets;
+    await WatchdogService.evaluate(T0 + MINUTE);
+    await WatchdogService.evaluate(T0 + 60 * MINUTE);
+    expect(alerts).toEqual([]);
+    expect(WatchdogService.getState("notes-service")).toMatchObject({
+      mode: "push",
+      status: "pending",
+    });
+  });
+
+  it("still tells the recovery of an outage it had told", async () => {
+    const { alerts, pullTargets } = setup({
+      pullTargets: [target("notes-service", false)],
+    });
+    await WatchdogService.evaluate(T0);
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+
+    pullTargets.length = 0;
+    WatchdogService.deps.getPushTargetIds = () => [
+      { id: "notes-service", name: "Notes", device: null },
+    ];
+    await WatchdogService.evaluate(T0 + 3 * MINUTE);
+    WatchdogService.recordHeartbeat("notes-service", {
+      nowMs: T0 + 10 * MINUTE,
+    });
+    await WatchdogService.settled();
+    expect(alerts[1]).toBe("🟢 **Notes** recovered after 10m");
   });
 });

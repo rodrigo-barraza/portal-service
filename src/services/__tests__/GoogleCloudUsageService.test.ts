@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
 import GoogleCloudUsageService, {
-  __internal,
+  cloudFailureWords,
+  summarizeTimeSeries,
 } from "../GoogleCloudUsageService.ts";
-
-const {
-  KNOWN_API_METADATA,
+import {
   EXCLUDED_INFRASTRUCTURE_SERVICES,
+  KNOWN_API_METADATA,
   prettifyServiceIdentifier,
   resolveApiMetadata,
-} = __internal;
+} from "../external-usage/GoogleApiCatalog.ts";
 
 describe("GoogleCloudUsageService metadata", () => {
   it("uses the full Cloud Monitoring labels for Maps Platform backends", () => {
@@ -75,6 +75,95 @@ describe("GoogleCloudUsageService.isValidServiceIdentifier", () => {
     expect(
       GoogleCloudUsageService.isValidServiceIdentifier("UPPER.googleapis.com"),
     ).toBe(false);
+  });
+});
+
+describe("summarizeTimeSeries", () => {
+  const series = (
+    service: string,
+    codeClass: string | undefined,
+    points: Array<[string, number]>,
+  ) => ({
+    resource: { labels: { service } },
+    metric: {
+      labels: Object.fromEntries(
+        codeClass ? [["response_code_class", codeClass]] : [],
+      ),
+    },
+    points: points.map(([endTime, requests]) => ({
+      interval: { endTime: { seconds: Date.parse(endTime) / 1000 } },
+      value: { int64Value: requests },
+    })),
+  });
+
+  it("adds a service's response classes up and keeps an outcome nobody recorded apart", () => {
+    const [gemini, ...others] = summarizeTimeSeries(
+      [
+        series("generativelanguage.googleapis.com", "2xx", [
+          ["2025-06-02T10:00:00Z", 6],
+          ["2025-06-01T10:00:00Z", 2],
+        ]),
+        series("generativelanguage.googleapis.com", "4xx", [
+          ["2025-06-02T11:00:00Z", 1],
+        ]),
+        series("generativelanguage.googleapis.com", "5xx", [
+          ["2025-06-02T12:00:00Z", 1],
+        ]),
+        series("generativelanguage.googleapis.com", undefined, [
+          ["2025-06-02T12:00:00Z", 2],
+        ]),
+      ],
+      "2025-06-01",
+    );
+    expect(others).toEqual([]);
+    expect(gemini).toMatchObject({
+      displayName: "Gemini API",
+      source: "cloud",
+      totalRequests: 12,
+      successRequests: 8,
+      errorRequests: 2,
+      unknownRequests: 2,
+      errorRate: 0.2,
+      dailySeries: [
+        { date: "2025-06-01", requests: 2, errorRequests: 0, partial: true },
+        { date: "2025-06-02", requests: 10, errorRequests: 2, partial: false },
+      ],
+    });
+  });
+
+  it("leaves out the console's own traffic and services nobody called", () => {
+    expect(
+      summarizeTimeSeries(
+        [
+          series("monitoring.googleapis.com", "2xx", [
+            ["2025-06-02T10:00:00Z", 6],
+          ]),
+          series("places.googleapis.com", "2xx", [["2025-06-02T10:00:00Z", 0]]),
+        ],
+        "2025-06-01",
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe("cloudFailureWords", () => {
+  it("says what to do about a missing role, and never repeats the raw error", () => {
+    expect(
+      cloudFailureWords(
+        Object.assign(new Error("7 PERMISSION_DENIED: secret"), { code: 7 }),
+      ),
+    ).toMatch(/Monitoring Viewer role/);
+    expect(
+      cloudFailureWords(
+        Object.assign(
+          new Error("7 PERMISSION_DENIED: requires billing to be enabled"),
+          { code: 7 },
+        ),
+      ),
+    ).toMatch(/^Billing is off/);
+    expect(cloudFailureWords(new Error("credentials at /secret/path"))).toBe(
+      "Cloud Monitoring's figures can't be read",
+    );
   });
 });
 

@@ -3,15 +3,23 @@
 //   • Google Cloud APIs — GCP Cloud Monitoring (GoogleCloudUsageService)
 //   • LLM providers     — prism's `requests` collection
 //   • Data APIs         — tools-service's `external-api-usage` buckets
-// (both via ExternalProviderUsageService)
+// (both via ExternalProviderUsageService). Our own records know Google's
+// APIs too, and each is shown from one of the two: see UsageMerge.
 
 import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import { Router, type Request, type Response } from "express";
 import GoogleCloudUsageService, {
-  type ApiUsageSummary,
+  cloudFailureWords,
 } from "../services/GoogleCloudUsageService.ts";
 import ExternalProviderUsageService from "../services/ExternalProviderUsageService.ts";
+import { isGoogleApiHost } from "../services/external-usage/ProviderCatalog.ts";
+import { getGoogleTimeSeries } from "../services/external-usage/GoogleChart.ts";
+import {
+  googleCoverage,
+  mergeGoogleUsage,
+} from "../services/external-usage/UsageMerge.ts";
+import { CLOUD_MONITORING_SOURCE } from "../services/external-usage/UsageTypes.ts";
 import logger from "../utils/logger.ts";
 import { queryParam } from "../utils/http.ts";
 import { sanitizeUsagePeriod } from "../utils/usagePeriod.ts";
@@ -44,20 +52,22 @@ router.get("/", async (req: Request, res: Response) => {
     throw new HttpError("Failed to fetch external API usage summary", 500);
   }
 
-  const services: ApiUsageSummary[] = [];
+  const google =
+    googleResult.status === "fulfilled" ? googleResult.value : null;
+  const providers =
+    providerResult.status === "fulfilled" ? providerResult.value : null;
   const unreachableSources: string[] = [];
 
-  if (googleResult.status === "fulfilled") {
-    services.push(...googleResult.value.services);
-  } else {
-    unreachableSources.push("google-cloud-monitoring");
+  let googleFailure: string | null = null;
+  if (googleResult.status === "rejected") {
+    googleFailure = cloudFailureWords(googleResult.reason);
+    unreachableSources.push(CLOUD_MONITORING_SOURCE);
     logger.warn(
       `[ExternalApis] Google source unavailable: ${getErrorMessage(googleResult.reason)}`,
     );
   }
 
   if (providerResult.status === "fulfilled") {
-    services.push(...providerResult.value.services);
     unreachableSources.push(...providerResult.value.unreachableSources);
   } else {
     unreachableSources.push("provider-usage");
@@ -66,10 +76,13 @@ router.get("/", async (req: Request, res: Response) => {
     );
   }
 
+  const googleServices = mergeGoogleUsage(
+    google,
+    providers?.googleServices ?? [],
+  );
+  const services = [...googleServices, ...(providers?.services ?? [])];
   services.sort((first, second) => second.totalRequests - first.totalRequests);
 
-  const google =
-    googleResult.status === "fulfilled" ? googleResult.value : null;
   res.json({
     services,
     totalRequests: services.reduce(
@@ -85,6 +98,10 @@ router.get("/", async (req: Request, res: Response) => {
     projectIds: google?.projectIds ?? [],
     unreachableProjectIds: google?.unreachableProjectIds ?? [],
     unreachableSources,
+    coverage: [
+      ...googleCoverage(google, googleFailure, googleServices),
+      ...(providers?.coverage ?? []),
+    ],
     fetchedAt: new Date().toISOString(),
   });
 });
@@ -92,13 +109,15 @@ router.get("/", async (req: Request, res: Response) => {
 // ── GET /timeseries — Per-service daily time-series ───────────
 // Daily request counts broken down by success/error for one external
 // API. The identifier's shape picks the backing source:
-//   *.googleapis.com  → GCP Cloud Monitoring
+//   *.googleapis.com  → whichever source the summary shows for it, and
+//                       our own records where Cloud Monitoring fails
 //   llm:<provider>    → prism requests collection
 //   anything else     → tools-service usage buckets (hostname)
 //
 // Query params:
 //   ?service=places.googleapis.com  (required — service identifier)
 //   ?period=30d                     (default: 30d)
+//   ?source=cloud|local             (keeps to the card's; default: the summary's)
 
 router.get("/timeseries", async (req: Request, res: Response) => {
   const serviceIdentifier = queryParam(req, "service");
@@ -119,14 +138,19 @@ router.get("/timeseries", async (req: Request, res: Response) => {
     );
   }
 
-  const isGoogleService =
-    serviceIdentifier.endsWith(".googleapis.com") &&
-    GoogleCloudUsageService.isValidServiceIdentifier(serviceIdentifier);
+  const cardSource = queryParam(req, "source");
+  if (
+    cardSource !== undefined &&
+    cardSource !== "cloud" &&
+    cardSource !== "local"
+  ) {
+    throw new HttpError("Invalid source: it is cloud or local", 400);
+  }
 
   try {
     res.json(
-      isGoogleService
-        ? await GoogleCloudUsageService.getTimeSeries(serviceIdentifier, period)
+      isGoogleApiHost(serviceIdentifier)
+        ? await getGoogleTimeSeries(serviceIdentifier, period, cardSource)
         : await ExternalProviderUsageService.getTimeSeries(
             serviceIdentifier,
             period,
