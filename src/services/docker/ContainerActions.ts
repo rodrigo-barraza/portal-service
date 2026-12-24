@@ -15,7 +15,11 @@ import {
   tryParseDockerError,
 } from "../../wrappers/DockerErrors.ts";
 import logger from "../../utils/logger.ts";
-import { withContainer, type DockerTarget } from "./ContainerGuard.ts";
+import {
+  withContainer,
+  type DockerTarget,
+  type GuardedContainer,
+} from "./ContainerGuard.ts";
 import { ensureRunning } from "./ContainerRunning.ts";
 
 export type ContainerAction = "restart" | "stop" | "start";
@@ -74,23 +78,48 @@ export function resolveDockerDevice(deviceId: string): DockerTarget | null {
   return { id: deviceId, device };
 }
 
-/** Send the action. A restart that got cut off is finished with a start. */
+/**
+ * What became of a restart whose answer never came. Docker may have been
+ * cut off after the stop, and then it is started here; or it never heard of
+ * the restart, and then the same process still runs, however well it looks.
+ */
+async function settleRestart(
+  device: DeviceEntry,
+  container: GuardedContainer,
+  error: unknown,
+): Promise<DockerResponse> {
+  const reason = describeDockerError(error);
+  const now = await ensureRunning(device, container.id);
+  if (!now) {
+    throw new HttpError(
+      `${reason} The container does not run now, and could not be started.`,
+      502,
+    );
+  }
+  const startedAt = now.State?.StartedAt;
+  if (startedAt && startedAt !== container.startedAt) {
+    return { statusCode: 204, body: "" };
+  }
+  throw new HttpError(
+    `${reason} The container still runs as it did before, so it was not restarted.`,
+    502,
+  );
+}
+
 async function send(
   device: DeviceEntry,
-  containerId: string,
+  container: GuardedContainer,
   action: ContainerAction,
 ): Promise<DockerResponse> {
   try {
     return await DockerClient.dockerRequest(
       device,
       "POST",
-      `/containers/${containerId}${ACTION_SPECS[action].path}`,
+      `/containers/${container.id}${ACTION_SPECS[action].path}`,
       { timeout: ACTION_TIMEOUT_MS },
     );
   } catch (error: unknown) {
-    if (action === "restart" && (await ensureRunning(device, containerId))) {
-      return { statusCode: 204, body: "" };
-    }
+    if (action === "restart") return settleRestart(device, container, error);
     throw new HttpError(describeDockerError(error), 502);
   }
 }
@@ -107,9 +136,9 @@ export function runContainerAction(
   logLabel: string = containerName,
 ): Promise<string> {
   const spec = ACTION_SPECS[action];
-  return withContainer(target, containerName, action, async ({ id }) => {
-    logger.info(`[${spec.label}] ${logLabel} → ${id.slice(0, 12)}`);
-    const { statusCode, body } = await send(target.device, id, action);
+  return withContainer(target, containerName, action, async (container) => {
+    logger.info(`[${spec.label}] ${logLabel} → ${container.id.slice(0, 12)}`);
+    const { statusCode, body } = await send(target.device, container, action);
     const alreadyDone = statusCode === 304 ? spec.alreadyDone : null;
 
     if (statusCode === 204 || alreadyDone) {

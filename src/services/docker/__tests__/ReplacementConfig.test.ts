@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { operatorConfig, planReplacement } from "../ReplacementConfig.ts";
 
-const target = { tag: "notes:latest", imageId: "sha-old" };
+const IMAGE = "sha256:0ld";
+const volume = (Name: string, Destination: string, RW = true) => ({
+  Type: "volume",
+  Name,
+  Destination,
+  RW,
+});
 
 describe("operatorConfig", () => {
   it("leaves out what the container only had from its image", () => {
@@ -58,6 +64,44 @@ describe("operatorConfig", () => {
 });
 
 describe("planReplacement", () => {
+  it("creates from the image it was given, not from a tag", () => {
+    const original = { Id: "a".repeat(64), Config: { Image: "notes:latest" } };
+    expect(planReplacement(original, {}, IMAGE).payload.Image).toBe(IMAGE);
+  });
+
+  it("asks for each volume by its name, and once", () => {
+    const { payload } = planReplacement(
+      {
+        Id: "a".repeat(64),
+        HostConfig: {
+          Binds: ["/cache", "named:/named:ro"],
+          Mounts: [
+            { Type: "volume", Target: "/data/", ReadOnly: true },
+            { Type: "volume", Source: "chosen", Target: "/chosen" },
+            { Type: "tmpfs", Target: "/tmp" },
+          ],
+        },
+        Mounts: [
+          volume("c0ffee", "/cache"),
+          volume("named", "/named", false),
+          volume("f00d", "/data", false),
+          volume("chosen", "/chosen"),
+          volume("beef", "/of-the-image", false),
+        ],
+      },
+      {},
+      IMAGE,
+    );
+    expect(payload.HostConfig).toEqual({
+      Binds: ["c0ffee:/cache", "named:/named:ro", "beef:/of-the-image:ro"],
+      Mounts: [
+        { Type: "volume", Target: "/data/", ReadOnly: true, Source: "f00d" },
+        { Type: "volume", Source: "chosen", Target: "/chosen" },
+        { Type: "tmpfs", Target: "/tmp" },
+      ],
+    });
+  });
+
   it("carries over a volume that has no name in the settings", () => {
     const { payload } = planReplacement(
       {
@@ -69,7 +113,7 @@ describe("planReplacement", () => {
         ],
       },
       {},
-      target,
+      IMAGE,
     );
     expect(payload.HostConfig).toEqual({
       Binds: ["/etc/localtime:/etc/localtime:ro", "f00d:/data"],
@@ -85,7 +129,7 @@ describe("planReplacement", () => {
           HostConfig: { NetworkMode },
         },
         {},
-        target,
+        IMAGE,
       ).payload.Hostname;
     expect(hostname("notes")).toBe("notes");
     expect(hostname("a".repeat(12))).toBeUndefined();
@@ -102,7 +146,7 @@ describe("planReplacement", () => {
         },
       },
       {},
-      target,
+      IMAGE,
     );
     expect(payload.NetworkingConfig).toEqual({ EndpointsConfig: { main: {} } });
     expect(furtherNetworks).toEqual([["extra", { Aliases: ["x"] }]]);

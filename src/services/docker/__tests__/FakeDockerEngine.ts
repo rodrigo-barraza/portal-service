@@ -2,7 +2,8 @@
 // Containers by name or id, tags → image ids, and the rules of the real
 // engine that a rollback leans on: an image's defaults are merged into the
 // container it makes, only one network is taken at creation, a name is
-// held by one container. Tests put it in DockerClient's place.
+// held by one container, an image goes with its last tag. Tests put it in
+// DockerClient's place.
 
 import type { DockerResponse } from "../../../wrappers/DockerClient.ts";
 import {
@@ -21,6 +22,10 @@ export interface FakeContainer {
   config: Config;
   hostConfig: Config;
   networks: Record<string, Config>;
+  mounts?: Config[];
+  /** Counts the starts; a stop leaves it as it is. */
+  starts: number;
+  /** Without one, a container with a health check passes it at once. */
   health?: string;
   exitCode?: number;
   restartCount?: number;
@@ -88,6 +93,7 @@ export class FakeDockerEngine {
       config: mergeDefaults({}, this.images.get(container.image)?.config ?? {}),
       hostConfig: {},
       networks: {},
+      starts: 1,
       ...container,
     };
     this.containers.push(added);
@@ -136,7 +142,11 @@ export class FakeDockerEngine {
       .split("/")
       .filter(Boolean)
       .map(decodeURIComponent);
-    if (kind === "images") return this.answerImage(reference, verb, url);
+    if (kind === "images") {
+      return method === "DELETE"
+        ? this.untag(reference)
+        : this.answerImage(reference, verb, url);
+    }
     if (kind === "networks") {
       const container = this.find(String(body.Container));
       if (!container) return reply(404, { message: "No such container" });
@@ -168,15 +178,31 @@ export class FakeDockerEngine {
     }
     return reply(200, {
       Id: id,
+      RepoTags: this.tagsOf(id),
       Created: "2026-09-01T00:00:00Z",
       Size: 10,
       Config: this.images.get(id)?.config,
     });
   }
 
+  private tagsOf(imageId: string): string[] {
+    return [...this.tags]
+      .filter(([, id]) => id === imageId)
+      .map(([tag]) => tag);
+  }
+
+  private untag(tag: string): DockerResponse {
+    const id = this.tags.get(tag);
+    if (!id) return reply(404, { message: "No such image" });
+    this.tags.delete(tag);
+    if (this.tagsOf(id).length === 0) this.images.delete(id);
+    return reply(200, []);
+  }
+
   private create(name: string, body: Config): DockerResponse {
     if (this.find(name)) return reply(409, { message: "name in use" });
-    const image = this.tags.get(String(body.Image));
+    const wanted = String(body.Image);
+    const image = this.images.has(wanted) ? wanted : this.tags.get(wanted);
     if (!image) return reply(404, { message: "No such image" });
     const { HostConfig, NetworkingConfig, ...own } = body;
     const networks = (NetworkingConfig as Config).EndpointsConfig as Record<
@@ -212,10 +238,12 @@ export class FakeDockerEngine {
       case "POST start":
         if (container.running) return reply(304);
         container.running = true;
+        container.starts++;
         this.images.get(container.image)?.onStart?.(container);
         return reply(204);
       case "POST restart":
         container.running = true;
+        container.starts++;
         return reply(204);
       case "POST rename": {
         const name = url.searchParams.get("name")!;
@@ -234,11 +262,15 @@ export class FakeDockerEngine {
           RestartCount: container.restartCount ?? 0,
           State: {
             Running: container.running,
+            StartedAt: new Date(container.starts * 1000).toISOString(),
             ExitCode: container.exitCode ?? 0,
-            Health: container.health ? { Status: container.health } : null,
+            Health: container.config.Healthcheck
+              ? { Status: container.health ?? "healthy" }
+              : null,
           },
           Config: container.config,
           HostConfig: container.hostConfig,
+          Mounts: container.mounts ?? [],
           NetworkSettings: { Networks: container.networks },
         });
       default:

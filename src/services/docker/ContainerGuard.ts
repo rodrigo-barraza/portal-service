@@ -5,12 +5,11 @@
 
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import type { DeviceEntry } from "../../types.ts";
-import { DockerClient } from "../../wrappers/DockerClient.ts";
 import {
   DockerStatusError,
   describeDockerError,
 } from "../../wrappers/DockerErrors.ts";
-import type { ContainerInspect } from "./ContainerLifecycle.ts";
+import { inspectContainer } from "./ContainerRunning.ts";
 import { isOwnContainer, type ContainerIdentity } from "./SelfContainer.ts";
 
 export interface DockerTarget {
@@ -31,7 +30,15 @@ const OWN_CONTAINER_REFUSALS: Record<
     "This is the portal's own service. Rolling it back from here would stop the program that does the work.",
 };
 
-/** What is being done, under the container's id and under its name. */
+export interface GuardedContainer extends ContainerIdentity {
+  /** When it was started last, before the action; null when it never was. */
+  startedAt: string | null;
+}
+
+/** Take another id or name under the same lock, until the action ends. */
+export type Hold = (reference: string) => void;
+
+/** What is being done, under every id and name that belongs to it. */
 const running = new Map<string, GuardedAction>();
 
 function refuseIfBusy(deviceId: string, references: string[]): void {
@@ -50,13 +57,17 @@ function refuseIfBusy(deviceId: string, references: string[]): void {
 async function identify(
   target: DockerTarget,
   reference: string,
-): Promise<ContainerIdentity> {
+): Promise<GuardedContainer> {
   try {
-    const { Id, Name } = await DockerClient.dockerGetJson<ContainerInspect>(
+    const { Id, Name, State } = await inspectContainer(
       target.device,
-      `/containers/${encodeURIComponent(reference)}/json`,
+      reference,
     );
-    return { id: Id, name: (Name ?? reference).replace(/^\//, "") };
+    return {
+      id: Id,
+      name: (Name ?? reference).replace(/^\//, ""),
+      startedAt: State?.StartedAt ?? null,
+    };
   } catch (error: unknown) {
     if (error instanceof DockerStatusError && error.statusCode === 404) {
       throw new HttpError(
@@ -73,7 +84,7 @@ export async function withContainer<T>(
   target: DockerTarget,
   reference: string,
   action: GuardedAction,
-  run: (container: ContainerIdentity) => Promise<T>,
+  run: (container: GuardedContainer, hold: Hold) => Promise<T>,
 ): Promise<T> {
   // Asked first by the name given: in the middle of a rollback the name
   // belongs to no container at all.
@@ -85,11 +96,16 @@ export async function withContainer<T>(
 
   const references = [container.id, container.name];
   refuseIfBusy(target.id, references);
-  const keys = references.map((value) => `${target.id}/${value}`);
-  for (const key of keys) running.set(key, action);
+  const held = new Set<string>();
+  const hold: Hold = (value) => {
+    const key = `${target.id}/${value}`;
+    held.add(key);
+    running.set(key, action);
+  };
+  references.forEach(hold);
   try {
-    return await run(container);
+    return await run(container, hold);
   } finally {
-    for (const key of keys) running.delete(key);
+    for (const key of held) running.delete(key);
   }
 }

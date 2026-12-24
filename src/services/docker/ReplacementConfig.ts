@@ -6,6 +6,7 @@
 // operator set; everything else is left out, so that Docker fills in the
 // defaults of the image the replacement is made from.
 
+import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 /** Docker's container and image `Config`; every field may be null. */
@@ -113,26 +114,62 @@ export function operatorConfig(
   return config;
 }
 
-/** Volumes Docker made for the original without a name in its HostConfig. */
-function unnamedVolumes(original: OriginalContainer): string[] {
+/** The part of a mount in HostConfig.Mounts that is read here. */
+interface MountSpec {
+  Type?: string;
+  Source?: string;
+  Target?: string;
+}
+
+/** As an inspect writes it: "/data/" and "/data" are one place. */
+function destinationOf(target: string | undefined): string {
+  const clean = path.posix.normalize(target ?? "");
+  return clean.length > 1 ? clean.replace(/\/$/, "") : clean;
+}
+
+/**
+ * The mounts of the original, each volume by the name it has. The settings
+ * may ask for a volume without naming one, in three ways: a mount without a
+ * source, a bind that is only a destination, a volume of the image or of
+ * `-v /data`. Asked for again so, Docker would make a new and empty one.
+ */
+function mountsByName(original: OriginalContainer): {
+  Binds: string[];
+  Mounts?: MountSpec[];
+} {
   const host = original.HostConfig ?? {};
-  const bound = new Set([
-    ...((host.Binds as string[] | null) ?? []).map(
-      (bind) => bind.split(":")[1],
-    ),
-    ...((host.Mounts as Array<{ Target?: string }> | null) ?? []).map(
-      (mount) => mount.Target,
-    ),
-  ]);
-  return (original.Mounts ?? [])
-    .filter(
-      (mount) =>
-        mount.Type === "volume" && mount.Name && !bound.has(mount.Destination),
-    )
+  const volumes = new Map(
+    (original.Mounts ?? [])
+      .filter((mount) => mount.Type === "volume" && mount.Name)
+      .map((mount) => [destinationOf(mount.Destination), mount]),
+  );
+  const placed = new Set<string>();
+
+  const binds = ((host.Binds as string[] | null) ?? []).map((bind) => {
+    const parts = bind.split(":");
+    const destination = destinationOf(parts.length > 1 ? parts[1] : parts[0]);
+    placed.add(destination);
+    const name = volumes.get(destination)?.Name;
+    return parts.length === 1 && name ? `${name}:${bind}` : bind;
+  });
+  const mounts = (host.Mounts as MountSpec[] | null)?.map((mount) => {
+    const destination = destinationOf(mount.Target);
+    placed.add(destination);
+    const name = volumes.get(destination)?.Name;
+    return mount.Type === "volume" && !mount.Source && name
+      ? { ...mount, Source: name }
+      : mount;
+  });
+  const others = [...volumes]
+    .filter(([destination]) => !placed.has(destination))
     .map(
-      (mount) =>
-        `${mount.Name}:${mount.Destination}${mount.RW === false ? ":ro" : ""}`,
+      ([destination, { Name, RW }]) =>
+        `${Name}:${destination}${RW === false ? ":ro" : ""}`,
     );
+  return {
+    Binds: [...binds, ...others],
+    ...(mounts && { Mounts: mounts }),
+  };
 }
 
 export interface Replacement {
@@ -145,7 +182,7 @@ export interface Replacement {
 export function planReplacement(
   original: OriginalContainer,
   runningImage: DockerConfig,
-  target: { tag: string; imageId: string },
+  imageId: string,
 ): Replacement {
   const hostConfig = original.HostConfig ?? {};
   const networkMode = String(hostConfig.NetworkMode ?? "");
@@ -163,7 +200,7 @@ export function planReplacement(
   // Compose compares this label with the image to see what is up to date.
   const labels = mapOf(config.Labels);
   if (COMPOSE_IMAGE_LABEL in labels) {
-    labels[COMPOSE_IMAGE_LABEL] = target.imageId;
+    labels[COMPOSE_IMAGE_LABEL] = imageId;
   }
 
   // Creation-time fields only: the assigned address, endpoint id and MAC
@@ -184,14 +221,9 @@ export function planReplacement(
   return {
     payload: {
       ...config,
-      Image: target.tag,
-      HostConfig: {
-        ...hostConfig,
-        Binds: [
-          ...((hostConfig.Binds as string[] | null) ?? []),
-          ...unnamedVolumes(original),
-        ],
-      },
+      // By id: a deploy may move the tag before the container is made.
+      Image: imageId,
+      HostConfig: { ...hostConfig, ...mountsByName(original) },
       NetworkingConfig: {
         EndpointsConfig: first ? Object.fromEntries([first]) : {},
       },

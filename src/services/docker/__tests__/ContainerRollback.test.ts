@@ -13,13 +13,11 @@ vi.mock("../../../wrappers/DockerClient.ts", async () => {
   return fakeDockerModule;
 });
 
-import {
-  getPreviousImage,
-  rollbackToPreviousImage,
-} from "../ContainerRollback.ts";
+import { rollbackToPreviousImage } from "../ContainerRollback.ts";
+import { getPreviousImage } from "../ImageTags.ts";
 
 const NAME = "notes-service";
-const QUICK = { watchMs: 30, pollMs: 5 };
+const QUICK = { watchMs: 30, pollMs: 5, healthLimitMs: 90 };
 
 const NEW_IMAGE = {
   config: {
@@ -72,8 +70,18 @@ function resetEngine(originalIsRunning = true): void {
   });
 }
 
+const held: string[] = [];
 const rollback = () =>
-  rollbackToPreviousImage(device, NAME, { id: original.id, name: NAME }, QUICK);
+  rollbackToPreviousImage(
+    device,
+    NAME,
+    { id: original.id, name: NAME },
+    { hold: (reference) => held.push(reference), timing: QUICK },
+  );
+const replacement = () => engine.containers.find((one) => one !== original)!;
+/** Whether a call is about the replacement, and not about the original. */
+const isOfReplacement = (call: string, verb: RegExp) =>
+  verb.test(call) && !call.includes(original.id);
 
 /** The original, untouched or put back, and the tags as they were. */
 function expectOriginalBack(running = true): void {
@@ -83,7 +91,10 @@ function expectOriginalBack(running = true): void {
   expect(engine.tags.get(`${NAME}:previous`)).toBe("sha-old");
 }
 
-beforeEach(() => resetEngine());
+beforeEach(() => {
+  held.length = 0;
+  resetEngine();
+});
 
 describe("a rollback that works", () => {
   it("swaps the tags and replaces the container", async () => {
@@ -111,7 +122,7 @@ describe("a rollback that works", () => {
       "NODE_VERSION=24",
     ]);
     expect(config).toMatchObject({
-      Image: `${NAME}:latest`,
+      Image: "sha-old",
       Cmd: ["node", "src/index.js"],
       WorkingDir: "/srv",
       Healthcheck: { Test: ["CMD", "check-old"] },
@@ -158,6 +169,63 @@ describe("a rollback that works", () => {
       running: false,
     });
     expect(engine.calls.some((call) => call.endsWith("/start"))).toBe(false);
+  });
+
+  it("keeps the volume that had no name of its own", async () => {
+    original.hostConfig.Mounts = [{ Type: "volume", Target: "/data" }];
+    original.mounts = [
+      { Type: "volume", Name: "f00d", Destination: "/data", RW: true },
+    ];
+    await rollback();
+    expect(engine.containers[0].hostConfig).toMatchObject({
+      Binds: [],
+      Mounts: [{ Type: "volume", Target: "/data", Source: "f00d" }],
+    });
+  });
+
+  it("installs its own image though a deploy moves the tag meanwhile", async () => {
+    engine.images.set("sha-deploy", structuredClone(NEW_IMAGE));
+    engine.before = (call) => {
+      if (call === "POST /containers/create") {
+        engine.tags.set(`${NAME}:latest`, "sha-deploy");
+      }
+    };
+    await rollback();
+    expect(engine.containers[0].image).toBe("sha-old");
+    expect(engine.tags.get(`${NAME}:latest`)).toBe("sha-deploy");
+  });
+
+  it("keeps the original until the replacement has passed its health check", async () => {
+    let looks = 0;
+    engine.images.get("sha-old")!.onStart = (container) => {
+      container.health = "starting";
+    };
+    engine.before = (call) => {
+      const added = replacement();
+      if (!added?.running || call !== `GET /containers/${added.id}/json`) {
+        return;
+      }
+      expect(engine.containers).toContain(original);
+      // Later than a container without a check is watched for
+      if (++looks === 10) added.health = "healthy";
+    };
+    await expect(rollback()).resolves.toMatch(/^Rolled back/);
+    expect(looks).toBe(10);
+    expect(engine.containers).toHaveLength(1);
+  });
+
+  it("holds its temporary names, and the replacement's id once there is one", async () => {
+    engine.before = (call) => {
+      if (call === "POST /containers/create") {
+        expect(held).toEqual([
+          expect.stringMatching(/^notes-service-rollback-new-/),
+          expect.stringMatching(/^notes-service-rollback-old-/),
+        ]);
+      }
+      if (call.endsWith("/stop")) expect(held).toContain(replacement().id);
+    };
+    await rollback();
+    expect(held).toHaveLength(3);
   });
 
   it("says so when the replaced container could not be removed", async () => {
@@ -218,6 +286,13 @@ describe("a rollback that fails", () => {
       },
       /is unhealthy/,
     ],
+    [
+      "never passes its health check",
+      (container: FakeContainer) => {
+        container.health = "starting";
+      },
+      /did not pass its health check within/,
+    ],
   ])(
     "restores the original when the replacement %s",
     async (_, onStart, reason) => {
@@ -241,6 +316,57 @@ describe("a rollback that fails", () => {
     engine.failures[route] = "status";
     await expect(rollback()).rejects.toMatchObject({ statusCode: 502 });
     expectOriginalBack();
+  });
+
+  it("moves a replacement aside that Docker removes only at the second try", async () => {
+    engine.images.get("sha-old")!.onStart = (container) => {
+      container.running = false;
+    };
+    let refused = false;
+    engine.before = (call) => {
+      engine.failures = {};
+      if (!refused && isOfReplacement(call, /^DELETE .containers/)) {
+        refused = true;
+        engine.failures[call] = "status";
+      }
+    };
+    await expect(rollback()).rejects.toThrow(/back and running\.$/);
+    expect(refused).toBe(true);
+    expectOriginalBack();
+  });
+
+  it("restores the original beside a replacement that cannot be removed", async () => {
+    engine.images.get("sha-old")!.onStart = (container) => {
+      container.running = false;
+    };
+    engine.before = (call) => {
+      if (isOfReplacement(call, /^DELETE .containers/)) {
+        engine.failures[call] = "status";
+      }
+    };
+    await expect(rollback()).rejects.toThrow(
+      /back and running\. The failed replacement could not be removed: delete notes-service-rollback-new-/,
+    );
+    expect(original).toMatchObject({ name: NAME, running: true });
+    expect(replacement()).toMatchObject({
+      name: expect.stringMatching(/^notes-service-rollback-new-/),
+      running: false,
+    });
+  });
+
+  it("does not start the original beside a replacement that still runs", async () => {
+    engine.images.get("sha-old")!.onStart = (container) => {
+      container.health = "unhealthy";
+    };
+    engine.before = (call) => {
+      if (isOfReplacement(call, /^DELETE .containers|\/stop$/)) {
+        engine.failures[call] = "status";
+      }
+    };
+    await expect(rollback()).rejects.toThrow(
+      /still runs and could not be stopped, so the original was left stopped as notes-service\./,
+    );
+    expect(original).toMatchObject({ name: NAME, running: false });
   });
 
   it("starts the original again after a stop whose answer was lost", async () => {
@@ -275,6 +401,43 @@ describe("a rollback that fails", () => {
     engine.failures[`POST /containers/${original.id}/start`] = "status";
     await expect(rollback()).rejects.toThrow(
       /could NOT be started again\. Start notes-service by hand/,
+    );
+  });
+});
+
+describe("the tags after a rollback that failed", () => {
+  beforeEach(() => {
+    engine.failures["POST /containers/create"] = "status";
+  });
+
+  it("have no :latest where there was none", async () => {
+    engine.tags.delete(`${NAME}:latest`);
+    await expect(rollback()).rejects.toThrow(/was not touched\.$/);
+    expect([...engine.tags]).toEqual([[`${NAME}:previous`, "sha-old"]]);
+    expect(engine.images.has("sha-old")).toBe(true);
+  });
+
+  it("stay where a deploy has put them meanwhile", async () => {
+    engine.tags.delete(`${NAME}:latest`);
+    engine.images.set("sha-deploy", structuredClone(NEW_IMAGE));
+    engine.before = (call) => {
+      if (call === "POST /containers/create") {
+        engine.tags.set(`${NAME}:latest`, "sha-deploy");
+      }
+    };
+    await expect(rollback()).rejects.toMatchObject({ statusCode: 502 });
+    expect(engine.tags.get(`${NAME}:latest`)).toBe("sha-deploy");
+    expect(engine.tags.get(`${NAME}:previous`)).toBe("sha-old");
+  });
+
+  it("are named when they could not be put back", async () => {
+    engine.before = (call) => {
+      if (call === "POST /containers/create") {
+        engine.failures["POST /images/:ref/tag"] = "status";
+      }
+    };
+    await expect(rollback()).rejects.toThrow(
+      /The image tag notes-service:previous and notes-service:latest could not be put back: check it before the next deploy\.$/,
     );
   });
 });

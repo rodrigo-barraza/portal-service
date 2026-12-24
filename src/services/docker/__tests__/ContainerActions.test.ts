@@ -104,6 +104,38 @@ describe("one action at a time", () => {
     ).resolves.toBe("Container stopped");
   });
 
+  it("keeps others off what an action adds to its lock, until it ends", async () => {
+    const added = engine.add({ name: "notes-service-new", image: "sha" });
+    let finish = () => {};
+    const rollback = withContainer(
+      nas,
+      "notes-service",
+      "rollback",
+      (_, hold) => {
+        hold("notes-service-new");
+        hold(added.id);
+        return new Promise<void>((resolve) => (finish = resolve));
+      },
+    );
+    await vi.waitFor(() =>
+      expect(
+        runContainerAction(nas, "notes-service-new", "start"),
+      ).rejects.toMatchObject({ statusCode: 409 }),
+    );
+    for (const reference of [added.id, added.id.slice(0, 12)]) {
+      await expect(
+        runContainerAction(nas, reference, "stop"),
+      ).rejects.toMatchObject({ statusCode: 409 });
+    }
+    expect(changes()).toEqual([]);
+
+    finish();
+    await rollback;
+    await expect(
+      runContainerAction(nas, "notes-service-new", "stop"),
+    ).resolves.toBe("Container stopped");
+  });
+
   it("lets only one of two that arrive together through", async () => {
     const settled = await Promise.allSettled([
       runContainerAction(nas, "notes-service", "restart"),
@@ -145,15 +177,44 @@ describe("runContainerAction", () => {
     );
   });
 
-  it("starts a container that a cut-off restart left stopped", async () => {
-    const notes = engine.find("notes-service")!;
-    engine.failures["POST /containers/:ref/restart"] = "timeout";
-    engine.before = (call) => {
-      if (call.endsWith("/restart")) notes.running = false;
-    };
-    await expect(
-      runContainerAction(nas, "notes-service", "restart"),
-    ).resolves.toBe("Container restarted");
-    expect(notes.running).toBe(true);
+  describe("a restart whose answer never came", () => {
+    const restart = () => runContainerAction(nas, "notes-service", "restart");
+
+    it("is done when Docker restarted it all the same", async () => {
+      engine.failures["POST /containers/:ref/restart"] = "timeout-after";
+      await expect(restart()).resolves.toBe("Container restarted");
+    });
+
+    it("is finished here when it was cut off after the stop", async () => {
+      const notes = engine.find("notes-service")!;
+      engine.failures["POST /containers/:ref/restart"] = "timeout";
+      engine.before = (call) => {
+        if (call.endsWith("/restart")) notes.running = false;
+      };
+      await expect(restart()).resolves.toBe("Container restarted");
+      expect(notes.running).toBe(true);
+    });
+
+    it("has failed when the same process still runs", async () => {
+      engine.failures["POST /containers/:ref/restart"] = "timeout";
+      await expect(restart()).rejects.toMatchObject({
+        statusCode: 502,
+        message:
+          "Docker did not answer in time. The container still runs as it did before, so it was not restarted.",
+      });
+    });
+
+    it("has failed when the container cannot be started any more", async () => {
+      const notes = engine.find("notes-service")!;
+      engine.failures["POST /containers/:ref/restart"] = "timeout";
+      engine.failures["POST /containers/:ref/start"] = "status";
+      engine.before = (call) => {
+        if (call.endsWith("/restart")) notes.running = false;
+      };
+      await expect(restart()).rejects.toMatchObject({
+        statusCode: 502,
+        message: expect.stringMatching(/does not run now/),
+      });
+    });
   });
 });

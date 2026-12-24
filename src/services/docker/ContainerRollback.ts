@@ -1,186 +1,55 @@
 // ─── Container Rollback ─────────────────────────────────────
-// Every deploy re-tags the outgoing image as `<image>:previous`. A
-// rollback swaps `:latest` and `:previous` and replaces the container,
-// since Docker binds a container to an image at creation.
+// Swaps an image's `:latest` and `:previous` (see ImageTags) and replaces
+// the container, since Docker binds a container to an image at creation.
 //
 // The replacement is created under a name of its own while the original
-// still runs. The original is only removed once the replacement has kept
-// running for a while; until then every failure puts it back, by id.
+// still runs. The original is only removed once the replacement has proved
+// itself (see ReplacementWatch); until then every failure puts it back, by
+// id. All the while every name and id involved is under the action's lock.
 
 import { randomBytes } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
 import type { DeviceEntry } from "../../types.ts";
+import { DockerClient } from "../../wrappers/DockerClient.ts";
 import {
-  DockerClient,
-  type DockerResponse,
-} from "../../wrappers/DockerClient.ts";
-import {
+  DockerStatusError,
   describeDockerError,
-  tryParseDockerError,
 } from "../../wrappers/DockerErrors.ts";
 import logger from "../../utils/logger.ts";
+import type { Hold } from "./ContainerGuard.ts";
 import type { ContainerInspect } from "./ContainerLifecycle.ts";
 import { ensureRunning, inspectContainer } from "./ContainerRunning.ts";
+import { expectStatus, post } from "./DockerCommands.ts";
+import {
+  inspectImage,
+  restoreTags,
+  swapTags,
+  type TagSwap,
+} from "./ImageTags.ts";
 import {
   planReplacement,
-  type DockerConfig,
   type OriginalContainer,
   type Replacement,
 } from "./ReplacementConfig.ts";
+import {
+  DEFAULT_TIMING,
+  watchReplacement,
+  type RollbackTiming,
+} from "./ReplacementWatch.ts";
 import type { ContainerIdentity } from "./SelfContainer.ts";
 
 /** Creating and stopping can take minutes on a machine short of memory. */
 const SLOW_STEP_TIMEOUT_MS = 120_000;
 
-export interface RollbackTiming {
-  /** How long the replacement must keep running. */
-  watchMs: number;
-  pollMs: number;
-}
-
-const DEFAULT_TIMING: RollbackTiming = { watchMs: 10_000, pollMs: 1_000 };
-
-interface ImageInspect {
-  Id: string;
-  Created?: string;
-  Size?: number;
-  Config?: DockerConfig & { Labels?: Record<string, string> | null };
-}
-
-export interface PreviousImageInfo {
-  tag: string;
-  created: string | null;
-  size: number;
-  gitSha: string | null;
-  gitBranch: string | null;
-  buildTime: string | null;
-}
-
-interface RollbackPlan {
-  device: DeviceEntry;
-  imageName: string;
+interface RollbackPlan extends TagSwap {
   container: ContainerIdentity;
   /** It ran before, so it has to run after, whatever happens. */
   wasRunning: boolean;
-  runningImageId: string;
-  previousImageId: string;
-  latestImageId: string | null;
   replacement: Replacement;
   /** Names nobody else uses, for the two containers in between. */
   newName: string;
   oldName: string;
-}
-
-/** 502 carrying Docker's own message unless the response has one of `okStatuses`. */
-function expectStatus(
-  response: DockerResponse,
-  okStatuses: number[],
-  failure: string,
-): void {
-  if (okStatuses.includes(response.statusCode)) return;
-  throw new HttpError(
-    `${failure}: ${tryParseDockerError(response.body) || `status ${response.statusCode}`}.`,
-    502,
-  );
-}
-
-async function post(
-  device: DeviceEntry,
-  requestPath: string,
-  okStatuses: number[],
-  failure: string,
-  options: { timeout?: number; body?: unknown } = {},
-): Promise<DockerResponse> {
-  let response: DockerResponse;
-  try {
-    response = await DockerClient.dockerRequest(
-      device,
-      "POST",
-      requestPath,
-      options,
-    );
-  } catch (error: unknown) {
-    throw new HttpError(`${failure}: ${describeDockerError(error)}`, 502);
-  }
-  expectStatus(response, okStatuses, failure);
-  return response;
-}
-
-async function inspectImage(
-  device: DeviceEntry,
-  reference: string,
-): Promise<ImageInspect | null> {
-  const response = await DockerClient.dockerRequest(
-    device,
-    "GET",
-    `/images/${encodeURIComponent(reference)}/json`,
-    { timeout: 8_000 },
-  );
-  if (response.statusCode === 404) return null;
-  expectStatus(
-    response,
-    [200],
-    `The image ${reference} could not be inspected`,
-  );
-  return JSON.parse(response.body) as ImageInspect;
-}
-
-/** The `:previous` image a rollback would switch to, or null when there is none. */
-export async function getPreviousImage(
-  device: DeviceEntry,
-  imageName: string,
-): Promise<PreviousImageInfo | null> {
-  const tag = `${imageName}:previous`;
-  const image = await inspectImage(device, tag);
-  if (!image) return null;
-
-  const labels = image.Config?.Labels || {};
-  return {
-    tag,
-    created: image.Created || null,
-    size: image.Size || 0,
-    gitSha: labels["git.sha"] || null,
-    gitBranch: labels["git.branch"] || null,
-    buildTime: labels["build.time"] || null,
-  };
-}
-
-// ── Images ──────────────────────────────────────────────────
-
-async function tagImage(
-  { device, imageName }: RollbackPlan,
-  imageId: string,
-  tag: string,
-): Promise<void> {
-  await post(
-    device,
-    `/images/${encodeURIComponent(imageId)}/tag?repo=${encodeURIComponent(imageName)}&tag=${tag}`,
-    [201],
-    `The image could not be tagged as ${imageName}:${tag}`,
-  );
-}
-
-/** `:previous` becomes what runs now, so a second rollback rolls forward. */
-async function swapTags(plan: RollbackPlan): Promise<void> {
-  await tagImage(plan, plan.runningImageId, "previous");
-  await tagImage(plan, plan.previousImageId, "latest");
-}
-
-async function restoreTags(plan: RollbackPlan): Promise<void> {
-  const tags: Array<[string, string | null]> = [
-    ["latest", plan.latestImageId],
-    ["previous", plan.previousImageId],
-  ];
-  for (const [tag, imageId] of tags) {
-    if (!imageId) continue;
-    await tagImage(plan, imageId, tag).catch((error: unknown) => {
-      logger.error(
-        `[Rollback] ${plan.imageName}:${tag} was not put back: ${getErrorMessage(error)}`,
-      );
-    });
-  }
 }
 
 // ── Steps ───────────────────────────────────────────────────
@@ -234,10 +103,11 @@ async function planRollback(
     runningImageId: original.Image,
     previousImageId: previous.Id,
     latestImageId: latest?.Id ?? null,
-    replacement: planReplacement(original, runningImage.Config ?? {}, {
-      tag: `${imageName}:latest`,
-      imageId: previous.Id,
-    }),
+    replacement: planReplacement(
+      original,
+      runningImage.Config ?? {},
+      previous.Id,
+    ),
     newName: `${container.name}-rollback-new-${suffix}`,
     oldName: `${container.name}-rollback-old-${suffix}`,
   };
@@ -264,8 +134,39 @@ async function removeContainer(
   }
 }
 
+/** What to say of a container that Docker would not remove. */
+function leftBehind(name: string): string {
+  return ` The failed replacement could not be removed: delete ${name}, or Docker may start it again.`;
+}
+
+/**
+ * After a create that failed: its answer may have been lost once the
+ * container was made. The name holds this rollback's own random part, so
+ * what answers to it is ours. Resolves with what is left of it to say.
+ */
+async function removeOrphan({
+  device,
+  newName,
+}: RollbackPlan): Promise<string> {
+  try {
+    const orphan = await inspectContainer(device, newName);
+    if (orphan.Name !== `/${newName}`) return "";
+    return (await removeContainer(device, orphan.Id))
+      ? ""
+      : leftBehind(newName);
+  } catch (error: unknown) {
+    const isGone = error instanceof DockerStatusError;
+    return isGone && error.statusCode === 404
+      ? ""
+      : ` A container called ${newName} may have been left behind.`;
+  }
+}
+
 /** Create the replacement beside the original, stopped, and return its id. */
-async function createReplacement(plan: RollbackPlan): Promise<string> {
+async function createReplacement(
+  plan: RollbackPlan,
+  hold: Hold,
+): Promise<string> {
   const { device, newName, replacement } = plan;
   let replacementId: string;
   try {
@@ -277,16 +178,12 @@ async function createReplacement(plan: RollbackPlan): Promise<string> {
       { body: replacement.payload, timeout: SLOW_STEP_TIMEOUT_MS },
     );
     replacementId = String((JSON.parse(body) as { Id?: unknown }).Id || "");
-    if (!replacementId) throw new HttpError("Docker gave it no id", 502);
+    if (!replacementId) throw new HttpError("Docker gave it no id.", 502);
   } catch (error: unknown) {
-    // The answer may have been lost after the container was made. Its name
-    // holds this rollback's own random part, so what answers to it is ours.
-    const orphan = await inspectContainer(device, newName).catch(() => null);
-    if (orphan?.Name === `/${newName}`) {
-      await removeContainer(device, orphan.Id);
-    }
-    throw error;
+    const left = await removeOrphan(plan);
+    throw new HttpError(`${getErrorMessage(error)}${left}`, 502);
   }
+  hold(replacementId);
 
   try {
     for (const [network, endpoint] of replacement.furtherNetworks) {
@@ -299,48 +196,34 @@ async function createReplacement(plan: RollbackPlan): Promise<string> {
       );
     }
   } catch (error: unknown) {
-    await removeContainer(device, replacementId);
-    throw error;
+    const isRemoved = await removeContainer(device, replacementId);
+    const left = isRemoved ? "" : leftBehind(newName);
+    throw new HttpError(`${getErrorMessage(error)}${left}`, 502);
   }
   return replacementId;
 }
 
-/** Throw as soon as the replacement ends, restarts or reports itself unhealthy. */
-async function watchReplacement(
+async function rename(
   device: DeviceEntry,
   containerId: string,
-  { watchMs, pollMs }: RollbackTiming,
+  name: string,
 ): Promise<void> {
-  const until = Date.now() + watchMs;
-  let missedAfterwards = 0;
-  for (;;) {
-    await delay(pollMs);
-    const isOver = Date.now() >= until;
-    let inspect: ContainerInspect;
-    try {
-      inspect = await inspectContainer(device, containerId);
-    } catch (error: unknown) {
-      if (isOver && ++missedAfterwards >= 3) {
-        throw new HttpError(
-          `The replacement could not be checked: ${describeDockerError(error)}`,
-          502,
-        );
-      }
-      continue;
-    }
+  await post(
+    device,
+    `/containers/${containerId}/rename?name=${encodeURIComponent(name)}`,
+    [204],
+    `A container could not take the name ${name}`,
+  );
+}
 
-    const { State: state = {}, RestartCount: restarts = 0 } = inspect;
-    if (!state.Running || state.Restarting || restarts > 0) {
-      throw new HttpError(
-        `The previous version did not keep running (exit code ${state.ExitCode ?? "unknown"}).`,
-        502,
-      );
-    }
-    if (state.Health?.Status === "unhealthy") {
-      throw new HttpError("The previous version is unhealthy.", 502);
-    }
-    if (isOver) return;
-  }
+async function stop(device: DeviceEntry, containerId: string): Promise<void> {
+  await post(
+    device,
+    `/containers/${containerId}/stop?t=10`,
+    [204, 304],
+    "The running container could not be stopped",
+    { timeout: SLOW_STEP_TIMEOUT_MS },
+  );
 }
 
 /** Put the replacement in the original's place, and see that it stays up. */
@@ -350,25 +233,9 @@ async function switchOver(
   timing: RollbackTiming,
 ): Promise<void> {
   const { device, container } = plan;
-  const rename = (id: string, name: string) =>
-    post(
-      device,
-      `/containers/${id}/rename?name=${encodeURIComponent(name)}`,
-      [204],
-      `A container could not take the name ${name}`,
-    );
-
-  if (plan.wasRunning) {
-    await post(
-      device,
-      `/containers/${container.id}/stop?t=10`,
-      [204, 304],
-      "The running container could not be stopped",
-      { timeout: SLOW_STEP_TIMEOUT_MS },
-    );
-  }
-  await rename(container.id, plan.oldName);
-  await rename(replacementId, container.name);
+  if (plan.wasRunning) await stop(device, container.id);
+  await rename(device, container.id, plan.oldName);
+  await rename(device, replacementId, container.name);
   if (!plan.wasRunning) return;
 
   await post(
@@ -381,6 +248,53 @@ async function switchOver(
   await watchReplacement(device, replacementId, timing);
 }
 
+// ── The way back ────────────────────────────────────────────
+
+/** A container as it is now; null when it is gone or cannot be read. */
+function lookUp(
+  device: DeviceEntry,
+  reference: string,
+): Promise<ContainerInspect | null> {
+  return inspectContainer(device, reference).catch(() => null);
+}
+
+/** One step on the way back: a failure is logged, and the next step follows. */
+async function attempt(step: Promise<void>): Promise<void> {
+  await step.catch((error: unknown) => {
+    logger.error(`[Rollback] ${getErrorMessage(error)}`);
+  });
+}
+
+/** Give a container a name, unless it has it: an answer may have been lost. */
+async function giveName(
+  device: DeviceEntry,
+  containerId: string,
+  name: string,
+): Promise<void> {
+  if ((await lookUp(device, containerId))?.Name === `/${name}`) return;
+  await attempt(rename(device, containerId, name));
+}
+
+/**
+ * Clear the failed replacement out of the original's way: removed, or
+ * where Docker refuses that, stopped and under its own name. Null once it
+ * is gone, else what is known of it.
+ */
+async function clearReplacement(
+  { device, newName }: RollbackPlan,
+  replacementId: string,
+): Promise<{ name: string; runs: boolean } | null> {
+  if (await removeContainer(device, replacementId)) return null;
+  await attempt(stop(device, replacementId));
+  await giveName(device, replacementId, newName);
+  if (await removeContainer(device, replacementId)) return null;
+  const left = await lookUp(device, replacementId);
+  return {
+    name: left?.Name?.replace(/^\//, "") ?? newName,
+    runs: left?.State?.Running === true,
+  };
+}
+
 /**
  * Undo a switch that failed at any step. Resolves with a sentence on what
  * stands now, since that is what the person who asked has to know.
@@ -391,34 +305,29 @@ async function putBack(
   timing: RollbackTiming,
 ): Promise<string> {
   const { device, container, wasRunning } = plan;
-  await removeContainer(device, replacementId);
+  const leftover = await clearReplacement(plan, replacementId);
+  await giveName(device, container.id, container.name);
 
-  // The answer to a rename may have been lost, so the name is looked up.
-  const nameOf = async (reference: string) =>
-    inspectContainer(device, reference).catch(() => null);
-  if ((await nameOf(container.id))?.Name !== `/${container.name}`) {
-    await post(
-      device,
-      `/containers/${container.id}/rename?name=${encodeURIComponent(container.name)}`,
-      [204],
-      "The original did not get its name back",
-    ).catch((error: unknown) => {
-      logger.error(`[Rollback] ${getErrorMessage(error)}`);
-    });
-  }
-
-  const holder = await nameOf(container.name);
-  if (holder && holder.Id !== container.id) {
+  const holder = await lookUp(device, container.name);
+  const isForeign =
+    holder && holder.Id !== container.id && holder.Id !== replacementId;
+  if (isForeign) {
     return `Another container has taken the name ${container.name} meanwhile, so the original was left stopped as ${plan.oldName}.`;
   }
-  const name = holder ? container.name : plan.oldName;
-  const misnamed = holder ? "" : ` It is now called ${name}.`;
-  if (!wasRunning) {
-    return `The original is back, stopped as it was.${misnamed}`;
+  const name = holder?.Id === container.id ? container.name : plan.oldName;
+  if (leftover?.runs && wasRunning) {
+    // Two of one service would fight over its port and its files.
+    return `The failed replacement still runs and could not be stopped, so the original was left stopped as ${name}. Remove ${leftover.name}, then start ${name}.`;
   }
+
+  const notes = [
+    name === container.name ? "" : ` It is now called ${name}.`,
+    leftover ? leftBehind(leftover.name) : "",
+  ].join("");
+  if (!wasRunning) return `The original is back, stopped as it was.${notes}`;
   return (await ensureRunning(device, container.id, 2 * timing.pollMs))
-    ? `The original is back and running.${misnamed}`
-    : `The original could NOT be started again. Start ${name} by hand.`;
+    ? `The original is back and running.${notes}`
+    : `The original could NOT be started again. Start ${name} by hand.${notes}`;
 }
 
 /**
@@ -430,21 +339,24 @@ export async function rollbackToPreviousImage(
   device: DeviceEntry,
   imageName: string,
   container: ContainerIdentity,
-  timing: RollbackTiming = DEFAULT_TIMING,
+  { hold, timing = DEFAULT_TIMING }: { hold: Hold; timing?: RollbackTiming },
 ): Promise<string> {
   const plan = await planRollback(device, imageName, container);
+  hold(plan.newName);
+  hold(plan.oldName);
+
   let replacementId: string | null = null;
   try {
     await swapTags(plan);
     logger.info(`[Rollback] ${container.name} → ${plan.previousImageId}`);
-    replacementId = await createReplacement(plan);
+    replacementId = await createReplacement(plan, hold);
     await switchOver(plan, replacementId, timing);
   } catch (error: unknown) {
-    await restoreTags(plan);
+    const tags = await restoreTags(plan);
     const outcome = replacementId
       ? await putBack(plan, replacementId, timing)
       : "The container was not touched.";
-    throw new HttpError(`${getErrorMessage(error)} ${outcome}`, 502);
+    throw new HttpError(`${getErrorMessage(error)} ${outcome}${tags}`, 502);
   }
 
   const removed = await removeContainer(device, container.id);
