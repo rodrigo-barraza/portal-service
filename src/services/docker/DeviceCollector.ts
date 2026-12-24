@@ -1,7 +1,7 @@
 // ─── One Docker Host's Containers ───────────────────────────
 // Two readings kept apart: the LIST (which containers there are and their
 // states: one quick call) and the FIGURES (one stats call a container,
-// which Docker answers once a second, so a round takes several seconds).
+// which Docker 24.0.2 answers once a second: a round takes some seconds).
 // What is served is the newest list with the newest figures, so a stopped
 // container shows at once and is never outlived by an older round.
 
@@ -14,17 +14,18 @@ import {
   describeDockerError,
 } from "../../wrappers/DockerErrors.ts";
 import { LifecycleCache, type ContainerInspect } from "./ContainerLifecycle.ts";
-import {
-  MAX_DOCKER_CALLS_PER_DEVICE,
-  limitDockerCalls,
-} from "./DockerCallLimit.ts";
+import { limitDockerCalls } from "./DockerCallLimit.ts";
 import {
   DockerStatsParser,
   containerName,
-  type ContainerFigures,
-  type CounterSample,
   type RawRecord,
 } from "./DockerStatsParser.ts";
+import {
+  FiguresReader,
+  NOT_READ_YET,
+  type DockerGet,
+  type Reading,
+} from "./FiguresReader.ts";
 import {
   confirmOwnContainer,
   isOwnContainer,
@@ -33,32 +34,28 @@ import {
 
 const FIRST_RETRY_MS = seconds(30);
 const LONGEST_RETRY_MS = seconds(300);
-
-/** The last answer to a container's stats call: figures, or why there are none. */
-type Reading =
-  | (ContainerFigures & { statsAvailable: true; statsError: null })
-  | { statsError: string };
-
-const NOT_READ_YET: Reading = {
-  statsError: "Its figures have not been read yet.",
-};
+/** So many in a row, without one answer between them: Docker is stalled. */
+const TIMEOUTS_OF_A_STALL = 8;
 
 function identityOf(entry: RawRecord): ContainerIdentity {
   return { id: String(entry.Id), name: containerName(entry) };
 }
 
 /** A fan-out of reads that gives up once Docker has stopped answering. */
-function createRound(deviceId: string, device: DeviceEntry) {
+function createRound(deviceId: string, device: DeviceEntry): DockerGet {
   let timeoutsInARow = 0;
-  return <T>(requestPath: string): Promise<T> =>
+  return <T>(requestPath: string, timeoutMs?: number): Promise<T> =>
     limitDockerCalls(deviceId, async () => {
-      // A full set of calls without one answer: Docker is stalled, and
-      // asking for every other container would only add to its load.
-      if (timeoutsInARow >= MAX_DOCKER_CALLS_PER_DEVICE) {
+      // Asking for every other container would only add to its load.
+      if (timeoutsInARow >= TIMEOUTS_OF_A_STALL) {
         throw new DockerTimeoutError(0);
       }
       try {
-        const answer = await DockerClient.dockerGetJson<T>(device, requestPath);
+        const answer = await DockerClient.dockerGetJson<T>(
+          device,
+          requestPath,
+          timeoutMs,
+        );
         timeoutsInARow = 0;
         return answer;
       } catch (error: unknown) {
@@ -85,9 +82,7 @@ export class DeviceCollector {
   private failures = 0;
   private hostMemory: number | null = null;
   private readonly readings = new Map<string, Reading>();
-  private readonly samples = new Map<string, CounterSample>();
-  /** Running containers with one sample so far: no processor share yet. */
-  private readonly sampledOnce = new Set<string>();
+  private readonly figures = new FiguresReader();
   private readonly lifecycles = new LifecycleCache();
   private listing: { startedAt: number; done: Promise<void> } | null = null;
   private round: Promise<boolean> | null = null;
@@ -175,14 +170,14 @@ export class DeviceCollector {
     this.lifecycles.keepOnly(
       new Set(this.entries.map((entry) => String(entry.Id))),
     );
-    // A container that stopped counts from zero when it starts again.
     const running = new Set(
       this.entries
         .filter((entry) => entry.State === "running")
         .map((entry) => String(entry.Id)),
     );
-    for (const kept of [this.readings, this.samples, this.sampledOnce]) {
-      for (const id of kept.keys()) if (!running.has(id)) kept.delete(id);
+    this.figures.keepOnly(running);
+    for (const id of this.readings.keys()) {
+      if (!running.has(id)) this.readings.delete(id);
     }
     this.inspecting ??= this.inspectChanged(device).finally(() => {
       this.inspecting = null;
@@ -207,8 +202,8 @@ export class DeviceCollector {
   /**
    * A new list, then the stats of every running container. Resolves with
    * the containers a history can take, or with null when the list could not
-   * be had. One without figures, or without a processor share yet, is left
-   * out: its zeros would draw a dip that never was.
+   * be had. One without figures is left out: its zeros would draw a dip
+   * that never was.
    */
   public async collect(
     device: DeviceEntry,
@@ -219,10 +214,7 @@ export class DeviceCollector {
       this.round = null;
     });
     if (!(await this.round)) return null;
-    return this.containers(device).filter(
-      ({ statsError }, index) =>
-        !statsError && !this.sampledOnce.has(String(this.entries[index].Id)),
-    );
+    return this.containers(device).filter(({ statsError }) => !statsError);
   }
 
   private async takeRound(
@@ -241,7 +233,11 @@ export class DeviceCollector {
     const failed: string[] = [];
     await Promise.all(
       running.map(async (entry) => {
-        const reading = await this.readFigures(get, String(entry.Id));
+        const reading = await this.figures.read(
+          get,
+          String(entry.Id),
+          this.hostMemory,
+        );
         this.readings.set(String(entry.Id), reading);
         if (reading.statsError) failed.push(containerName(entry));
       }),
@@ -252,31 +248,5 @@ export class DeviceCollector {
       );
     }
     return true;
-  }
-
-  private async readFigures(
-    get: <T>(requestPath: string) => Promise<T>,
-    id: string,
-  ): Promise<Reading> {
-    try {
-      const raw = await get<RawRecord>(
-        `/containers/${id}/stats?stream=false&one-shot=true`,
-      );
-      if (!DockerStatsParser.hasFigures(raw)) {
-        return { statsError: "Docker gave no figures for it." };
-      }
-      const sample = DockerStatsParser.counters(raw);
-      const previous = this.samples.get(id);
-      const figures = DockerStatsParser.parseFigures(raw, sample, {
-        previous,
-        hostMemory: this.hostMemory,
-      });
-      this.samples.set(id, sample);
-      if (previous) this.sampledOnce.delete(id);
-      else this.sampledOnce.add(id);
-      return { ...figures, statsAvailable: true, statsError: null };
-    } catch (error: unknown) {
-      return { statsError: describeDockerError(error) };
-    }
   }
 }

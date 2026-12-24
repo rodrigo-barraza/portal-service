@@ -70,13 +70,18 @@ const listed = (name: string, State = "running", Status = "Up 2 days") => ({
   State,
   Status,
 });
-const stats = (received = 1000, second = 0) => ({
-  read: new Date(Date.UTC(2026, 11, 23, 21, 0, second)).toISOString(),
-  cpu_stats: {
-    cpu_usage: { total_usage: 1e9 },
-    system_cpu_usage: 1e10,
+/** The counters of a container that keeps half of one core busy, of eight. */
+const processor = (at: number) => {
+  const sinceBoot = at - Date.UTC(2026, 11, 1);
+  return {
+    cpu_usage: { total_usage: sinceBoot * 0.5e6 },
+    system_cpu_usage: sinceBoot * 8e6,
     online_cpus: 8,
-  },
+  };
+};
+const stats = (received = 1000) => ({
+  read: new Date().toISOString(),
+  cpu_stats: processor(Date.now()),
   memory_stats: { usage: 1000, limit: 5000, stats: { total_inactive_file: 1 } },
   networks: { eth0: { rx_bytes: received, tx_bytes: 0 } },
 });
@@ -95,9 +100,15 @@ function dockerWith(
     if (path.startsWith("/containers/json")) return containers;
     const id = path.split("/")[2];
     const entry = containers.find(({ Id }) => Id === id)!;
-    return path.includes("/stats?")
-      ? statsOf(entry.Names[0].slice(1))
-      : { Id: id, ...inspect };
+    if (!path.includes("/stats?")) return { Id: id, ...inspect };
+    const answer = statsOf(entry.Names[0].slice(1)) as object;
+    if (path.includes("one-shot=true")) return answer;
+    const earlier = Date.now() - 1000;
+    return {
+      ...answer,
+      preread: new Date(earlier).toISOString(),
+      precpu_stats: processor(earlier),
+    };
   };
 }
 const refuses: Answer = () => {
@@ -190,39 +201,67 @@ describe("the containers", () => {
     ]);
   });
 
-  it("never has more than eight calls out to one Docker", async () => {
-    const names = Array.from({ length: 30 }, (_, index) => `app-${index}`);
+  it("never has more than 32 calls out to one Docker", async () => {
+    const names = Array.from({ length: 80 }, (_, index) => `app-${index}`);
     docker.answers[NAS] = dockerWith(names.map((name) => listed(name)));
     await tick();
-    expect(countCalls("/stats?")).toBe(30);
-    expect(docker.mostAtOnce).toBe(8);
+    expect(countCalls("/stats?")).toBe(80);
+    expect(docker.mostAtOnce).toBe(32);
+  });
+
+  it("measures the processor from the first look on, with one sample after it", async () => {
+    docker.answers[NAS] = dockerWith([listed("notes")]);
+    service.noteDemand();
+    await tick();
+    expect((await byName("notes")).cpu).toEqual({ percent: 50, cores: 8 });
+    expect(countCalls("one-shot=true")).toBe(0);
+
+    pass(5);
+    await tick();
+    expect((await byName("notes")).cpu).toEqual({ percent: 50, cores: 8 });
+    expect(countCalls("one-shot=true")).toBe(1);
+    expect(countCalls("/stats?")).toBe(2);
+  });
+
+  it("reads a container that was made again as a new one", async () => {
+    docker.answers[NAS] = dockerWith([listed("notes")]);
+    service.noteDemand();
+    await tick();
+    docker.answers[NAS] = dockerWith([
+      { ...listed("remade"), Names: ["/notes"] },
+    ]);
+    docker.calls = [];
+    pass(5);
+    await tick();
+    expect(docker.calls.filter((call) => call.includes("/stats?"))).toEqual([
+      `${NAS} /containers/${idOf("remade")}/stats?stream=false`,
+    ]);
+    expect((await byName("notes")).cpu.percent).toBe(50);
   });
 
   it("stops asking a Docker that has stopped answering", async () => {
-    const names = Array.from({ length: 30 }, (_, index) => `app-${index}`);
+    const names = Array.from({ length: 120 }, (_, index) => `app-${index}`);
     const listing = dockerWith(names.map((name) => listed(name)));
     docker.answers[NAS] = (path) => {
       if (/stats|\/json$/.test(path)) throw new errors.DockerTimeoutError(8000);
       return listing(path);
     };
     await tick();
-    expect(countCalls("/stats?")).toBeLessThan(20);
+    // The 32 that were out, and the few let out before the eighth gave up
+    expect(countCalls("/stats?")).toBeLessThanOrEqual(40);
     const all = await service.getAll(NAS);
-    expect(all).toHaveLength(30);
+    expect(all).toHaveLength(120);
     expect(all.every(({ statsError }) => statsError !== null)).toBe(true);
   });
 
   it("gives rates from the second sample on", async () => {
     let received = 1000;
-    let second = 0;
-    docker.answers[NAS] = dockerWith([listed("notes")], () =>
-      stats(received, second),
-    );
+    docker.answers[NAS] = dockerWith([listed("notes")], () => stats(received));
     service.noteDemand();
     await tick();
     expect((await byName("notes")).network.rxRate).toBeNull();
 
-    [received, second] = [6000, 10];
+    received = 6000;
     pass(10);
     await tick();
     expect((await byName("notes")).network.rxRate).toBe(500);
@@ -367,11 +406,7 @@ describe("the collector", () => {
         .getHistory(NAS)
         [NAS].map(({ containers }) => Object.keys(containers));
     await tick();
-    // One sample gives no processor share, and a zero is not one.
-    expect(kept()).toEqual([["old"]]);
-    pass(30);
-    await tick();
-    expect(kept()).toEqual([["old"], ["notes", "old"]]);
+    expect(kept()).toEqual([["notes", "old"]]);
     expect(persistSnapshot).toHaveBeenLastCalledWith(NAS, [
       expect.objectContaining({ name: "notes" }),
       expect.objectContaining({ name: "old" }),

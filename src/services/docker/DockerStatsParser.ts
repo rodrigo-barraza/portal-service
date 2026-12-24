@@ -30,7 +30,8 @@ export type ContainerFigures = Pick<
 >;
 
 export interface ParseContext {
-  previous?: CounterSample;
+  /** One that `follows` accepts. */
+  previous: CounterSample;
   /** The host's RAM in bytes; null while it is not known. */
   hostMemory?: number | null;
 }
@@ -155,13 +156,13 @@ function sumInterfaces(
   return Object.values(interfaces).reduce((sum, entry) => sum + entry[key], 0);
 }
 
-/** Bytes per second; null on the first sample and after a counter reset. */
+/** Bytes per second; null without an earlier count and after a reset. */
 function rate(
-  previous: number | null | undefined,
+  previous: number | null,
   current: number | null,
   elapsedMs: number,
 ): number | null {
-  if (previous == null || current === null) return null;
+  if (previous === null || current === null) return null;
   if (elapsedMs <= 0 || current < previous) return null;
   return Math.round(((current - previous) / elapsedMs) * 1000);
 }
@@ -169,10 +170,10 @@ function rate(
 function parseNetwork(
   networks: unknown,
   sample: CounterSample,
-  previous: CounterSample | undefined,
+  previous: CounterSample,
 ): ContainerStats["network"] {
   const interfaces = parseInterfaces(networks);
-  const elapsedMs = previous ? sample.at - previous.at : 0;
+  const elapsedMs = sample.at - previous.at;
   return {
     rx: sample.received ?? 0,
     tx: sample.sent ?? 0,
@@ -182,8 +183,8 @@ function parseNetwork(
     txDropped: sumInterfaces(interfaces, "txDropped"),
     rxErrors: sumInterfaces(interfaces, "rxErrors"),
     txErrors: sumInterfaces(interfaces, "txErrors"),
-    rxRate: rate(previous?.received, sample.received, elapsedMs),
-    txRate: rate(previous?.sent, sample.sent, elapsedMs),
+    rxRate: rate(previous.received, sample.received, elapsedMs),
+    txRate: rate(previous.sent, sample.sent, elapsedMs),
     interfaces,
   };
 }
@@ -202,18 +203,29 @@ function parseBlockIO(blockStats: RawRecord): { read: number; write: number } {
   return totals;
 }
 
+/** The share of the machine's time, times its cores, as `docker stats` counts it. */
 function parseCpu(
   cpuStats: RawRecord,
   sample: CounterSample,
-  previous: CounterSample | undefined,
+  previous: CounterSample,
 ): { percent: number; cores: number } {
   const perCore = record(cpuStats.cpu_usage).percpu_usage as
     number[] | undefined;
   const cores = numberOf(cpuStats.online_cpus) || perCore?.length || 1;
-  const cpuDelta = previous ? sample.cpuTotal - previous.cpuTotal : 0;
-  const systemDelta = previous ? sample.systemTotal - previous.systemTotal : 0;
-  const share = cpuDelta > 0 && systemDelta > 0 ? cpuDelta / systemDelta : 0;
+  const share =
+    (sample.cpuTotal - previous.cpuTotal) /
+    (sample.systemTotal - previous.systemTotal);
   return { percent: roundPercent(share * cores * 100), cores };
+}
+
+/** What two samples are compared by: processor time and the clock. */
+function processorCounters(cpuStats: RawRecord, read: unknown) {
+  const at = Date.parse(String(read ?? ""));
+  return {
+    cpuTotal: numberOf(record(cpuStats.cpu_usage).total_usage),
+    systemTotal: numberOf(cpuStats.system_cpu_usage),
+    at: Number.isNaN(at) ? Date.now() : at,
+  };
 }
 
 export class DockerStatsParser {
@@ -288,24 +300,44 @@ export class DockerStatsParser {
   }
 
   public static counters(rawStats: RawRecord): CounterSample {
-    const cpuStats = record(rawStats.cpu_stats);
     const interfaces = rawStats.networks
       ? parseInterfaces(rawStats.networks)
       : null;
-    const read = Date.parse(String(rawStats.read ?? ""));
     return {
-      cpuTotal: numberOf(record(cpuStats.cpu_usage).total_usage),
-      systemTotal: numberOf(cpuStats.system_cpu_usage),
+      ...processorCounters(record(rawStats.cpu_stats), rawStats.read),
       received: interfaces && sumInterfaces(interfaces, "rxBytes"),
       sent: interfaces && sumInterfaces(interfaces, "txBytes"),
-      at: Number.isNaN(read) ? Date.now() : read,
     };
+  }
+
+  /**
+   * The first of the two samples Docker took for this answer; it repeats
+   * the processor's counters alone. None (`one-shot`) reads as all zeros.
+   */
+  public static precedingCounters(rawStats: RawRecord): CounterSample {
+    return {
+      ...processorCounters(record(rawStats.precpu_stats), rawStats.preread),
+      received: null,
+      sent: null,
+    };
+  }
+
+  /** Whether the time from `previous` to `sample` can be measured at all. */
+  public static follows(
+    sample: CounterSample,
+    previous: CounterSample,
+  ): boolean {
+    return (
+      previous.systemTotal > 0 &&
+      sample.systemTotal > previous.systemTotal &&
+      sample.cpuTotal >= previous.cpuTotal
+    );
   }
 
   public static parseFigures(
     rawStats: RawRecord,
     sample: CounterSample,
-    { previous, hostMemory = null }: ParseContext = {},
+    { previous, hostMemory = null }: ParseContext,
   ): ContainerFigures {
     const cpuStats = record(rawStats.cpu_stats);
     const memoryStats = record(rawStats.memory_stats);

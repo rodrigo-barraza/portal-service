@@ -129,16 +129,17 @@ describe("DockerStatsParser", () => {
     };
     const parse = (
       raw: Record<string, unknown>,
-      context: Parameters<typeof DockerStatsParser.parseFigures>[2] = {},
+      context: Partial<
+        Parameters<typeof DockerStatsParser.parseFigures>[2]
+      > = {},
     ) =>
-      DockerStatsParser.parseFigures(
-        raw,
-        DockerStatsParser.counters(raw),
-        context,
-      );
+      DockerStatsParser.parseFigures(raw, DockerStatsParser.counters(raw), {
+        previous,
+        ...context,
+      });
 
     it("reads processor, network, disk and process figures", () => {
-      const result = parse(rawStats, { previous });
+      const result = parse(rawStats);
       // (100 ms of processor / 1000 ms of machine) * 2 cores
       expect(result.cpu).toEqual({ percent: 20, cores: 2 });
       expect(result.cpuThrottling).toEqual({
@@ -210,14 +211,48 @@ describe("DockerStatsParser", () => {
     });
 
     it("gives rates between two samples, and none without", () => {
-      expect(parse(rawStats, { previous }).network).toMatchObject({
-        rxRate: 200,
-        txRate: 0,
-      });
-      expect(parse(rawStats).network).toMatchObject({
+      expect(parse(rawStats).network).toMatchObject({ rxRate: 200, txRate: 0 });
+      const uncounted = { ...previous, received: null, sent: null };
+      expect(parse(rawStats, { previous: uncounted }).network).toMatchObject({
         rxRate: null,
         txRate: null,
       });
+    });
+
+    it("takes Docker's own first sample from its answer", () => {
+      const both = {
+        ...rawStats,
+        preread: "2026-12-23T21:33:09.000Z",
+        precpu_stats: {
+          cpu_usage: { total_usage: 450000000 },
+          system_cpu_usage: 9800000000,
+        },
+      };
+      const first = DockerStatsParser.precedingCounters(both);
+      expect(first).toEqual({
+        cpuTotal: 450000000,
+        systemTotal: 9800000000,
+        received: null,
+        sent: null,
+        at: Date.parse("2026-12-23T21:33:09.000Z"),
+      });
+      expect(parse(both, { previous: first }).cpu.percent).toBe(50);
+    });
+
+    it("measures only from a sample that came before", () => {
+      const sample = DockerStatsParser.counters(rawStats);
+      const { follows, precedingCounters } = DockerStatsParser;
+      expect(follows(sample, previous)).toBe(true);
+      expect(follows(sample, { ...previous, cpuTotal: 500000000 })).toBe(true);
+      expect(follows(sample, { ...previous, cpuTotal: 500000001 })).toBe(false);
+      expect(follows(sample, sample)).toBe(false);
+      // What Docker sends for the sample it was asked to skip
+      const skipped = {
+        preread: "0001-01-01T00:00:00Z",
+        precpu_stats: { cpu_usage: { total_usage: 0 } },
+      };
+      expect(follows(sample, precedingCounters(skipped))).toBe(false);
+      expect(follows(sample, precedingCounters({}))).toBe(false);
     });
 
     it("gives no rate after a counter reset", () => {
