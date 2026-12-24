@@ -2,7 +2,14 @@
 // Read from the source its card is counted from, and never empty because
 // a query failed.
 
+import express from "express";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  ApiUsageSummary,
+  CloudUsageTimeSeriesResponse,
+} from "../UsageTypes.ts";
 
 const DAY = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10);
 
@@ -100,6 +107,30 @@ async function chart(service: string) {
     requests: series.map((day) => day.requests),
     ...(reason ? { reason } : {}),
   };
+}
+
+/** Per card of the dashboard, its count and what its chart adds up to. */
+async function cardAndChartCounts() {
+  const { default: router } =
+    await import("../../../routes/ExternalApisRoutes.ts");
+  const server = createServer(express().use("/external-apis", router));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const read = async (path: string) =>
+    (await fetch(`http://127.0.0.1:${port}/external-apis${path}`)).json();
+  try {
+    const { services } = (await read("")) as { services: ApiUsageSummary[] };
+    const counts = services.map(async (card) => {
+      const { series } = (await read(
+        `/timeseries?service=${card.serviceIdentifier}`,
+      )) as CloudUsageTimeSeriesResponse;
+      const drawn = series.reduce((sum, day) => sum + day.requests, 0);
+      return [card.serviceIdentifier, [card.totalRequests, drawn]];
+    });
+    return Object.fromEntries(await Promise.all(counts));
+  } finally {
+    server.close();
+  }
 }
 
 beforeEach(() => {
@@ -207,13 +238,36 @@ describe("getGoogleTimeSeries", () => {
     await expect(chart("customsearch.googleapis.com")).rejects.toThrow();
   });
 
-  it("adds up what one API is recorded under", async () => {
-    state.cloud = {};
+  // Nothing answers, or a project does that has fewer calls of it than we do
+  it.each([[{}], [{ own: { "generativelanguage.googleapis.com": 6 } }]])(
+    "adds up to its card's count, for each card of our own, with %j read",
+    async (cloud) => {
+      state.cloud = cloud;
+      state.own = { "generativelanguage.googleapis.com": 2 };
+      const counts = await cardAndChartCounts();
+      expect(counts).toEqual({
+        "llm:google": [5, 5],
+        "generativelanguage.googleapis.com": [2, 2],
+      });
+    },
+  );
+
+  it("adds up all one API is recorded under in the place of a cloud card", async () => {
     state.own = { "generativelanguage.googleapis.com": 2 };
-    expect(await chart("generativelanguage.googleapis.com")).toEqual({
+    state.detailRefusedBy = ["keys"];
+    const standIn = {
       displayName: "Gemini API",
       source: "local",
       requests: [7],
-    });
+      reason: expect.stringContaining("Cloud Monitoring gave no answer"),
+    };
+    const GEMINI = "generativelanguage.googleapis.com";
+    expect(await chart(GEMINI)).toEqual(standIn);
+
+    // The page still shows the cloud card, and its project refuses since
+    vi.resetModules();
+    state.cloud = {};
+    state.own = {};
+    expect(await chart(GEMINI)).toEqual({ ...standIn, requests: [5] });
   });
 });

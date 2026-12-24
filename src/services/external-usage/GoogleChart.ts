@@ -1,15 +1,20 @@
 // ─── Google Chart ───────────────────────────────────────────
 // The daily series behind a Google API's card, from the source its card is
-// counted from. A query Cloud Monitoring fails must not draw as "no
-// calls": our own records stand in, or the chart fails too. Another API's
-// calls never stand in for this one's.
+// counted from, so that both add up to the same. A query Cloud Monitoring
+// fails must not draw as "no calls": our own records stand in, or the
+// chart fails too. Another API's calls never stand in for this one's.
 
 import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
 import logger from "../../utils/logger.ts";
 import ExternalProviderUsageService from "../ExternalProviderUsageService.ts";
 import GoogleCloudUsageService from "../GoogleCloudUsageService.ts";
 import { addSeriesUp } from "./DailyCounts.ts";
-import { isShownFromCloud, ownRowsFor, sharedRowFor } from "./UsageMerge.ts";
+import {
+  hasOwnCard,
+  isShownFromCloud,
+  ownRowsFor,
+  sharedRowFor,
+} from "./UsageMerge.ts";
 import type {
   ApiUsageSummary,
   CloudUsageTimeSeriesResponse,
@@ -18,20 +23,18 @@ import type {
 const NO_CLOUD_ANSWER =
   "Cloud Monitoring gave no answer for this API, so these are the calls in our own records";
 
-/** Our own series of one API, which may be recorded under more than one name. */
-async function ownTimeSeries(
+/**
+ * Our own series in the place of a cloud card's, whose one name covers all
+ * the names we record the API under.
+ */
+async function standInTimeSeries(
   serviceIdentifier: string,
   period: string,
   rows: ApiUsageSummary[],
 ): Promise<CloudUsageTimeSeriesResponse> {
-  // Without a row, there are no calls to show and an empty series says so
-  const names =
-    rows.length > 0
-      ? rows.map((row) => row.serviceIdentifier)
-      : [serviceIdentifier];
   const answers = await Promise.all(
-    names.map((name) =>
-      ExternalProviderUsageService.getTimeSeries(name, period),
+    rows.map((row) =>
+      ExternalProviderUsageService.getTimeSeries(row.serviceIdentifier, period),
     ),
   );
   return {
@@ -63,14 +66,21 @@ export async function getGoogleTimeSeries(
     GoogleCloudUsageService.getSummary(period).catch(() => null),
     ExternalProviderUsageService.getSummary(period),
   ]);
-  const ownRows = ownRowsFor(serviceIdentifier, googleServices);
-  const sharedRow = sharedRowFor(serviceIdentifier, googleServices);
-
   const isFromCloud = isShownFromCloud(
     serviceIdentifier,
     cloud,
     googleServices,
   );
+  // A card of our own counts what has its very name; another name of the
+  // same API is on a card of its own.
+  if (!isFromCloud && hasOwnCard(serviceIdentifier, googleServices))
+    return ExternalProviderUsageService.getTimeSeries(
+      serviceIdentifier,
+      period,
+    );
+
+  const ownRows = ownRowsFor(serviceIdentifier, googleServices);
+  const sharedRow = sharedRowFor(serviceIdentifier, googleServices);
   if (isFromCloud) {
     try {
       return await GoogleCloudUsageService.getTimeSeries(
@@ -89,12 +99,18 @@ export async function getGoogleTimeSeries(
       return sharedTimeSeries(serviceIdentifier, period, sharedRow);
     if (!cloud?.projects.some(({ ok }) => ok))
       throw new Error("Cloud Monitoring gave no answer and we have no records");
+    // Neither source has a call of it, and an empty series says so
+    return ExternalProviderUsageService.getTimeSeries(
+      serviceIdentifier,
+      period,
+    );
   }
 
-  const own = await ownTimeSeries(serviceIdentifier, period, ownRows);
-  if (!isFromCloud) return own;
   const elsewhere = sharedRow
     ? `. More of them may be among those to ${sharedRow.serviceIdentifier}, a host that serves several APIs`
     : "";
-  return { ...own, reason: `${NO_CLOUD_ANSWER}${elsewhere}` };
+  return {
+    ...(await standInTimeSeries(serviceIdentifier, period, ownRows)),
+    reason: `${NO_CLOUD_ANSWER}${elsewhere}`,
+  };
 }

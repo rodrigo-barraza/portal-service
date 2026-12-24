@@ -127,14 +127,22 @@ export function isShownFromCloud(
   localGoogle: ApiUsageSummary[],
 ): boolean {
   const cloudRows = cloud?.services ?? [];
-  const isNamed = (service: ApiUsageSummary) =>
-    service.serviceIdentifier === serviceIdentifier;
-  const cloudRow = cloudRows.find(isNamed);
+  const cloudRow = cloudRows.find(
+    (service) => service.serviceIdentifier === serviceIdentifier,
+  );
   if (!cloudRow) return false;
   return (
-    !localGoogle.some(isNamed) ||
+    !hasOwnCard(serviceIdentifier, localGoogle) ||
     chooseRows(cloudRows, localGoogle).has(cloudRow)
   );
+}
+
+/** Whether our own records have a row of exactly this name, which is what a card of ours shows. */
+export function hasOwnCard(
+  serviceIdentifier: string,
+  localGoogle: ApiUsageSummary[],
+): boolean {
+  return localGoogle.some((row) => row.serviceIdentifier === serviceIdentifier);
 }
 
 /** Our own rows that count this API, by whichever of its names. */
