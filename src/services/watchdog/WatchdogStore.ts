@@ -70,7 +70,7 @@ export function toRecords(
       state: {
         ...state,
         isObserved: false,
-        missedCheck: false,
+        firstFailedAtMs: state.status === "down" ? state.firstFailedAtMs : null,
         listeningSinceMs: null,
         lastHeartbeatAtMs:
           state.lastHeartbeatAtMs === null

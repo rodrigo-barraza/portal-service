@@ -64,6 +64,7 @@ import {
 import {
   adoptState,
   newState,
+  noteCheck,
   observeDown,
   observeNothing,
   observeUp,
@@ -99,7 +100,6 @@ export interface WatchdogDeps extends AlertTimings {
   getPushTargetIds: () => PushTarget[];
   sendAlert: (message: string) => Promise<void>;
   store: WatchdogStore;
-  pushGraceMs: number;
 }
 
 const states = new Map<string, WatchdogState>();
@@ -286,8 +286,8 @@ export default class WatchdogService {
       const silentForMs = nowMs - silentFromMs;
       // Pushers that stop together run out of their grace up to a beat
       // apart; the first to do so waits for one that is late as well.
-      state.missedCheck =
-        state.status === "up" && silentForMs > deps.pushGraceMs / 2;
+      if (state.status === "up")
+        noteCheck(state, nowMs, silentForMs > deps.pushGraceMs / 2);
       if (silentForMs > deps.pushGraceMs) {
         observeDown(
           state,

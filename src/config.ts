@@ -264,7 +264,8 @@ export const WATCHDOG_ALERT_COOLDOWN_MS = 10 * 60_000;
 export const WATCHDOG_DEVICE_OUTAGE_WINDOW_MS = 10 * 60_000;
 // Services take one health round more than infrastructure to be called
 // down. A confirmed alert waits this long, a round and the pass that reads
-// it, while others on its device are failing too.
+// it, while others on its device are failing too; and for one that began to
+// fail within that time, until it is confirmed or has recovered.
 export const WATCHDOG_DEVICE_HOLD_MS = 90_000;
 // What fails together on one device reports it within seconds. A /fail there
 // is this old before a pass tells of it, so that no pass falls in between.

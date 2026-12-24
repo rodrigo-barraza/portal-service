@@ -28,8 +28,11 @@ export interface WatchdogState {
   status: WatchdogStatus;
   /** Whether there is a reading of it now. Without one nothing is announced, neither down nor up. */
   isObserved: boolean;
-  /** Its last check failed, but it counts as up until the next one does too. */
-  missedCheck: boolean;
+  /**
+   * When it was first seen failing. Set while it still counts as up, it
+   * missed one check and the next one decides.
+   */
+  firstFailedAtMs: number | null;
   /** Last successful push heartbeat (push mode only), epoch ms. */
   lastHeartbeatAtMs: number | null;
   /** When this process began to listen for a target it only knows from the store. */
@@ -71,7 +74,7 @@ export function newState(
     ...target,
     status: "pending",
     isObserved: false,
-    missedCheck: false,
+    firstFailedAtMs: null,
     lastHeartbeatAtMs: null,
     listeningSinceMs: null,
     unhealthySinceMs: null,
@@ -91,6 +94,7 @@ export function observeDown(
   reason: string,
   sinceMs: number | null = null,
 ): void {
+  state.firstFailedAtMs ??= nowMs;
   state.noticedDownAtMs ??= nowMs;
   state.unhealthySinceMs = Math.min(
     state.unhealthySinceMs ?? nowMs,
@@ -98,8 +102,16 @@ export function observeDown(
   );
   state.status = "down";
   state.isObserved = true;
-  state.missedCheck = false;
   state.lastReason = reason;
+}
+
+/** Whether one that counts as up missed its last check, for the next one to decide. */
+export function noteCheck(
+  state: WatchdogState,
+  nowMs: number,
+  isMissed: boolean,
+): void {
+  state.firstFailedAtMs = isMissed ? (state.firstFailedAtMs ?? nowMs) : null;
 }
 
 export function observeUp(
@@ -111,7 +123,7 @@ export function observeUp(
     state.recoveredAfterMs = nowMs - state.unhealthySinceMs;
   state.status = "up";
   state.isObserved = true;
-  state.missedCheck = missedCheck;
+  noteCheck(state, nowMs, missedCheck);
   state.unhealthySinceMs = null;
   state.noticedDownAtMs = null;
 }
@@ -133,7 +145,7 @@ export function isAwaited(state: WatchdogState, nowMs: number): boolean {
 export function observeNothing(state: WatchdogState, nowMs: number): void {
   if (isAwaited(state, nowMs)) return;
   state.isObserved = false;
-  state.missedCheck = false;
+  state.firstFailedAtMs = null;
   if (state.alertedDown) return;
   state.status = "pending";
   state.unhealthySinceMs = null;
@@ -169,7 +181,6 @@ export function adoptState(
     return {
       ...saved,
       isObserved: false,
-      missedCheck: false,
       listeningSinceMs: nowMs,
     };
 
@@ -181,6 +192,7 @@ export function adoptState(
   if (live.status === "down") {
     live.unhealthySinceMs = saved.unhealthySinceMs ?? live.unhealthySinceMs;
     live.noticedDownAtMs = saved.noticedDownAtMs ?? live.noticedDownAtMs;
+    live.firstFailedAtMs = saved.firstFailedAtMs ?? live.firstFailedAtMs;
   } else {
     live.recoveredAfterMs =
       saved.unhealthySinceMs === null

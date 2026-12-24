@@ -284,4 +284,92 @@ describe("pushers on one device", () => {
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toContain("2 of the 2");
   });
+
+  describe("beside what is only asked", () => {
+    const [bot] = pushTargets;
+    const FAILED_AT = T0 + MINUTE;
+    const notes = (healthy: boolean, missedCheck = false) =>
+      target("notes-service", healthy, { device: NAS, missedCheck });
+
+    /** Passes every 30 s from the bot's /fail on, each with what the round before it saw. */
+    async function passesAfterFail(
+      options: Parameters<typeof setup>[0],
+      seenAtPass: (seconds: number) => PullTarget[],
+      untilSeconds: number,
+    ) {
+      const { alerts, pullTargets } = setup(options);
+      const toldAt: number[] = [];
+      for (let at = -60; at <= untilSeconds; at += 30) {
+        if (at === -60) await beat(bot.id, FAILED_AT + at * SECOND);
+        if (at === 0) await beat(bot.id, FAILED_AT, true);
+        pullTargets.splice(0, Infinity, ...seenAtPass(at));
+        await WatchdogService.evaluate(FAILED_AT + at * SECOND);
+        while (toldAt.length < alerts.length) toldAt.push(at);
+      }
+      return { alerts, toldAt };
+    }
+
+    it.each([
+      // Infrastructure is down with the first failed check
+      ["down", (at: number) => notes(at < 30), 120],
+      // A service is asked once more, a minute later
+      ["shaky", (at: number) => notes(at < 90, at >= 30 && at < 90), 180],
+    ])(
+      "tells a /fail in one message with what is first seen %s 30 s later",
+      async (_name, seen, confirmedAt) => {
+        const { alerts, toldAt } = await passesAfterFail(
+          { pushTargets: [bot] },
+          (at) => [seen(at)],
+          300,
+        );
+        expect(alerts).toHaveLength(1);
+        expect(alerts[0]).toContain("2 of the 2");
+        expect(toldAt).toEqual([confirmedAt]);
+      },
+    );
+
+    it("tells a /fail in one message with one that is falling silent", async () => {
+      const silent = { id: "messages", name: "Messages", device: NAS };
+      const options = { pushTargets: [bot, silent] };
+      const { store } = memoryStore();
+      setup({ ...options, store });
+      await beat(silent.id, FAILED_AT - 130 * SECOND);
+      const { alerts, toldAt } = await passesAfterFail(
+        { ...options, store },
+        () => [],
+        300,
+      );
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toContain("2 of the 2");
+      expect(toldAt).toEqual([120]);
+    });
+
+    it("tells a /fail alone as soon as the other recovers", async () => {
+      const { alerts, toldAt } = await passesAfterFail(
+        { pushTargets: [bot] },
+        (at) => [notes(at < 30 || at >= 60)],
+        300,
+      );
+      expect(alerts).toEqual([
+        "🔴 **Lupos Bot** is DOWN — explicit failure report",
+      ]);
+      expect(toldAt).toEqual([60]);
+    });
+
+    it("does not wait for one failure after another", async () => {
+      // Each fails for 75 s, and the next begins before it is over
+      const { alerts, toldAt } = await passesAfterFail(
+        { pushTargets: [bot] },
+        (at) =>
+          Array.from({ length: 9 }, (_, index) => {
+            const beganAt = 30 + index * 60;
+            const isFailing = at >= beganAt && at < beganAt + 75;
+            return target(`service-${index}`, !isFailing, { device: NAS });
+          }),
+        400,
+      );
+      expect(alerts).toHaveLength(1);
+      expect(toldAt).toEqual([120]);
+    });
+  });
 });

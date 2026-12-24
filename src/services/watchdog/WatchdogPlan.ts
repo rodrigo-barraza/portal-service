@@ -17,13 +17,15 @@ import {
 } from "./WatchdogState.ts";
 
 export interface AlertTimings {
+  /** A pusher silent for longer is down, and late from half of it on. */
+  pushGraceMs: number;
   /** Pull targets must stay unhealthy this long before alerting. */
   confirmDownMs: number;
   /** Minimum gap between down alerts for one target, or one device. */
   alertCooldownMs: number;
   /** Failures noticed within this span count as one outage of their device. */
   deviceOutageWindowMs: number;
-  /** How long an alert may wait for the rest of its device to be confirmed too. */
+  /** How long an alert waits for others failing on its device; for one that began within it, until it is confirmed or up. */
   deviceHoldMs: number;
   /** How old a pusher's failure must be when others are watched on its device. */
   reportSettleMs: number;
@@ -194,10 +196,34 @@ export function updateOutages(
   }
 }
 
+/** Seen failing, but neither confirmed nor told of yet. */
+function isUndecided(
+  state: WatchdogState,
+  timings: AlertTimings,
+  nowMs: number,
+): boolean {
+  return (
+    state.firstFailedAtMs !== null &&
+    !state.alertedDown &&
+    !isConfirmed(state, timings, nowMs)
+  );
+}
+
+/** When an undecided one is confirmed or called down, unless it recovers first. */
+function decidedAtMs(state: WatchdogState, timings: AlertTimings): number {
+  if (state.status === "down")
+    return state.noticedDownAtMs! + timings.confirmDownMs;
+  const untilNextCheckMs =
+    state.mode === "push" ? timings.pushGraceMs / 2 : timings.deviceHoldMs;
+  return state.firstFailedAtMs! + untilNextCheckMs;
+}
+
 /**
  * Whether a target's alert waits: others on its device are failing too but
  * aren't confirmed yet, or may be about to report it, and one message may
- * soon speak for all of them.
+ * soon speak for all of them. It waits for each until that is decided, but
+ * only for those that began within the hold: on a busy device something may
+ * always be about to fail.
  */
 function isHeld(
   state: WatchdogState,
@@ -206,15 +232,15 @@ function isHeld(
   nowMs: number,
 ): boolean {
   const dueAtMs = confirmedAtMs(state, timings);
-  if (dueAtMs === null || nowMs >= dueAtMs + timings.deviceHoldMs) return false;
+  if (dueAtMs === null) return false;
   if (state.mode === "push" && nowMs < dueAtMs + timings.reportSettleMs)
     return onDevice.length > 1;
+  const holdEndsAtMs = dueAtMs + timings.deviceHoldMs;
   return onDevice.some(
     (other) =>
-      other.missedCheck ||
-      (other.status === "down" &&
-        !other.alertedDown &&
-        !isConfirmed(other, timings, nowMs)),
+      isUndecided(other, timings, nowMs) &&
+      other.firstFailedAtMs! < holdEndsAtMs &&
+      nowMs < Math.max(holdEndsAtMs, decidedAtMs(other, timings)),
   );
 }
 

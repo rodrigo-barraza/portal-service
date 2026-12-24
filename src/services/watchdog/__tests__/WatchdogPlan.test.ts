@@ -14,6 +14,7 @@ import {
 const MINUTE = 60_000;
 const NOW = 1_000_000_000;
 const TIMINGS = {
+  pushGraceMs: 4 * MINUTE,
   confirmDownMs: 90_000,
   alertCooldownMs: 10 * MINUTE,
   deviceOutageWindowMs: 10 * MINUTE,
