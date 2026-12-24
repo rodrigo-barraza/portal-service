@@ -48,6 +48,7 @@ afterEach(() => {
 
 describe("a health round", () => {
   it("sends at most 8 probes at once and does not count the queue as response time", async () => {
+    vi.useFakeTimers();
     let active = 0;
     let peak = 0;
     fetchMock.mockImplementation(async () => {
@@ -63,14 +64,15 @@ describe("a health round", () => {
       ),
     );
 
-    const statuses = await ServiceRegistryService.checkAll();
+    const round = ServiceRegistryService.checkAll();
+    await vi.advanceTimersByTimeAsync(100);
+    const statuses = await round;
     expect(peak).toBe(8);
     expect(statuses.every((status) => status.healthy)).toBe(true);
     // Five batches of 20 ms: the last probes waited 80 ms for a slot
-    const slowest = Math.max(
-      ...statuses.map((status) => status.responseTimeMs ?? Infinity),
+    expect(new Set(statuses.map((status) => status.responseTimeMs))).toEqual(
+      new Set([20]),
     );
-    expect(slowest).toBeLessThan(80);
   });
 
   it("never probes what has no address or only its own machine reaches", async () => {
