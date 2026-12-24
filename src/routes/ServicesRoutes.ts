@@ -41,8 +41,8 @@ async function servicesResponse(refresh: boolean) {
       InfrastructureRegistryService.refresh(),
     ]);
   }
-  // A container stopped since the last round shows as stopped now, not at
-  // the next round.
+  // A container seen to have stopped since the last round shows as stopped
+  // now, not at the next round.
   await refreshContainers();
   const services = ServiceRegistryService.list();
   const infrastructure = InfrastructureRegistryService.list();

@@ -44,8 +44,8 @@ router.get("/", async (_req: Request, res: Response) => {
     // Specs are best-effort decoration — the device list must never fail on them.
   }
 
-  // The same answer as /services: a container stopped since the last health
-  // round shows as stopped now.
+  // The same answer as /services: a container seen to have stopped since the
+  // last health round shows as stopped now.
   await refreshContainers();
   const serviceStatusById = new Map(
     ServiceRegistryService.list().map((status) => [status.id, status]),

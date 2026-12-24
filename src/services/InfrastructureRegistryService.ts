@@ -6,7 +6,7 @@ import {
 } from "../config.ts";
 import logger from "../utils/logger.ts";
 import { DeviceResolver } from "../utils/DeviceResolver.ts";
-import { refreshContainers } from "./health/ContainerDirectory.ts";
+import { probeBesideContainers } from "./health/ContainerDirectory.ts";
 import {
   currentSurroundings,
   infrastructureSubject,
@@ -100,7 +100,7 @@ export default class InfrastructureRegistryService {
         null,
     );
 
-    const [records] = await Promise.all([
+    const records = await probeBesideContainers(() =>
       Promise.all(
         probed.map(async ([id, infra]): Promise<[string, ProbeRecord]> => [
           id,
@@ -110,8 +110,7 @@ export default class InfrastructureRegistryService {
           },
         ]),
       ),
-      refreshContainers(),
-    ]);
+    );
 
     probes.clear();
     for (const [id, record] of records) probes.set(id, record);

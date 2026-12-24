@@ -2,98 +2,76 @@
 // The latest container list, by device, for the health verdicts. Reads
 // what DockerStatsService already collects; asks Docker nothing itself.
 
-import { withTimeoutFallback } from "@rodrigo-barraza/utilities-library";
+import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
 import { CONTAINER_LIST_MAX_AGE_MS } from "../../config.ts";
-import DockerStatsService from "../DockerStatsService.ts";
 import type { ContainerStats } from "../../types.ts";
+import logger from "../../utils/logger.ts";
+import DockerStatsService from "../DockerStatsService.ts";
 
-/** The parts of a container a verdict reads. `lifecycle` and `protected` are absent where the collector doesn't report them. */
+/** The parts of a container a verdict reads. */
 export type ContainerReading = Pick<
   ContainerStats,
-  "name" | "device" | "state" | "status" | "ports"
-> & {
-  lifecycle?: {
-    startedAt: string | null;
-    finishedAt: string | null;
-    exitCode: number | null;
-    oomKilled?: boolean;
-    health: string | null;
-  } | null;
-  protected?: boolean;
-};
-
-// A stalled Docker must not hold up /services or a health round; the last
-// list serves until it answers.
-const READ_TIMEOUT_MS = 2_000;
+  "name" | "device" | "state" | "status" | "ports" | "lifecycle" | "protected"
+>;
 
 let containersByDevice = new Map<string, ContainerReading[]>();
-/** When each device's list was really read from its Docker. */
+/** When each device's list was read from its Docker. */
 let readAtMsByDevice = new Map<string, number>();
 
-interface ContainerCollector {
-  getAll: () => Promise<ContainerReading[]>;
-  /** Absent where the collector doesn't keep the time of its readings. */
-  getDeviceReadings?: () => Array<{
-    deviceId: string;
-    sampledAt: string | null;
-  }>;
-}
-
 /**
- * The collector goes on serving the last list of a Docker that stopped
- * answering. Where it doesn't say from when that is, the same objects
- * handed out again are the same reading.
+ * Take over the lists as they are held now, and have older ones read anew
+ * beside it. `first` waits a moment for those of a Docker never read.
  */
-function readAtMs(
-  deviceId: string,
-  containers: ContainerReading[],
-  sampledAt: string | null | undefined,
-): number {
-  if (sampledAt) return Date.parse(sampledAt);
-  const isSameReading = containersByDevice.get(deviceId)?.[0] === containers[0];
-  return (isSameReading && readAtMsByDevice.get(deviceId)) || Date.now();
+export async function refreshContainers(
+  waits: { first?: boolean } = {},
+): Promise<void> {
+  try {
+    const containers = await DockerStatsService.getAll(undefined, waits);
+    const readAt = new Map(
+      DockerStatsService.getDeviceReadings().flatMap(
+        ({ deviceId, sampledAt }) =>
+          sampledAt ? [[deviceId, Date.parse(sampledAt)]] : [],
+      ),
+    );
+    containersByDevice = new Map(
+      [...readAt.keys()].map((deviceId) => [
+        deviceId,
+        containers.filter(({ device }) => device === deviceId),
+      ]),
+    );
+    readAtMsByDevice = readAt;
+  } catch (error: unknown) {
+    // Verdicts go on with the last lists, and call them old in time
+    logger.warn(
+      `[ContainerDirectory] Containers not taken over: ${getErrorMessage(error)}`,
+    );
+  }
 }
 
-const collector: ContainerCollector = DockerStatsService;
-
-export async function refreshContainers(): Promise<void> {
-  const containers: ContainerReading[] | null = await withTimeoutFallback(
-    collector.getAll().catch(() => null),
-    READ_TIMEOUT_MS,
-    null,
-  );
-  if (!containers) return;
-
-  const next = new Map<string, ContainerReading[]>();
-  for (const container of containers) {
-    const onDevice = next.get(container.device) ?? [];
-    onDevice.push(container);
-    next.set(container.device, onDevice);
-  }
-
-  const sampledAt = new Map(
-    collector
-      .getDeviceReadings?.()
-      .map((reading) => [reading.deviceId, reading.sampledAt]),
-  );
-  readAtMsByDevice = new Map(
-    [...next].map(([deviceId, onDevice]) => [
-      deviceId,
-      readAtMs(deviceId, onDevice, sampledAt.get(deviceId)),
-    ]),
-  );
-  containersByDevice = next;
+/** A health round's probes, with the containers read beside them known at its end. */
+export async function probeBesideContainers<T>(
+  probe: () => Promise<T>,
+): Promise<T> {
+  const [result] = await Promise.all([
+    probe(),
+    refreshContainers({ first: true }),
+  ]);
+  await refreshContainers();
+  return result;
 }
 
 /**
- * Containers per device id. A device whose Docker gave nothing is absent:
+ * Containers per device id. A device whose Docker was never read is absent:
  * nothing is known about it, which is not the same as "runs nothing".
  */
 export function knownContainers(): ReadonlyMap<string, ContainerReading[]> {
   return containersByDevice;
 }
 
-/** Devices whose list is too old to say what runs there now. */
+/**
+ * Devices whose list is too old to say what runs there now. One missed read
+ * doesn't make it so, or a busy Docker would turn verdicts back and forth.
+ */
 export function staleDevices(): ReadonlySet<string> {
   const oldestMs = Date.now() - CONTAINER_LIST_MAX_AGE_MS;
   return new Set(

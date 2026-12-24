@@ -8,7 +8,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { InfrastructureEntry } from "../../../types.ts";
 
 vi.mock("../../DockerStatsService.ts", () => ({
-  default: { getAll: async () => [] },
+  default: { getAll: async () => [], getDeviceReadings: () => [] },
 }));
 
 const sockets = new Set<Socket>();

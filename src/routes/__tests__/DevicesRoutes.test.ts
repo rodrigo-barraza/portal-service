@@ -16,7 +16,12 @@ vi.mock("../../services/DockerStatsService.ts", () => ({
         state: "exited",
         status: "Exited (137) 2 hours ago",
         ports: [],
+        lifecycle: null,
+        protected: false,
       },
+    ],
+    getDeviceReadings: () => [
+      { deviceId: "synology", sampledAt: new Date().toISOString() },
     ],
   },
 }));

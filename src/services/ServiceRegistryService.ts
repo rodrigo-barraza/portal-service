@@ -7,7 +7,7 @@ import {
 } from "../config.ts";
 import logger from "../utils/logger.ts";
 import { DeviceResolver } from "../utils/DeviceResolver.ts";
-import { refreshContainers } from "./health/ContainerDirectory.ts";
+import { probeBesideContainers } from "./health/ContainerDirectory.ts";
 import {
   currentSurroundings,
   serviceSubject,
@@ -150,7 +150,7 @@ export default class ServiceRegistryService {
         notProbedReason(serviceSubject(id, service), surroundings) === null,
     );
 
-    const [records] = await Promise.all([
+    const records = await probeBesideContainers(() =>
       Promise.all(
         probed.map(async ([id, service]): Promise<[string, ProbeRecord]> => [
           id,
@@ -160,8 +160,7 @@ export default class ServiceRegistryService {
           },
         ]),
       ),
-      refreshContainers(),
-    ]);
+    );
 
     // Projects dropped from the registry, or no longer probed, leave no
     // cached state behind.

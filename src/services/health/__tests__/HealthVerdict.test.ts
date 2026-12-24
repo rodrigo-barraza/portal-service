@@ -41,6 +41,8 @@ function container(
     state: "running",
     status: "Up 2 days (healthy)",
     ports: [{ ip: "0.0.0.0", privatePort: 80, publicPort, type: "tcp" }],
+    lifecycle: null,
+    protected: false,
     ...overrides,
   };
 }
@@ -138,7 +140,7 @@ describe("judgeHealth", () => {
     });
   });
 
-  it("takes lifecycle and protected from a collector that reports them", () => {
+  it("passes on when it started, how it ended and whether it is protected", () => {
     const { container: reading } = judgeHealth(
       subject(),
       answered,
@@ -149,6 +151,9 @@ describe("judgeHealth", () => {
             startedAt: "2026-12-22T00:19:14Z",
             finishedAt: null,
             exitCode: 0,
+            oomKilled: false,
+            restartCount: 0,
+            restartPolicy: "always",
             health: "healthy",
           },
         }),
@@ -403,7 +408,7 @@ describe("a container list that is no longer current", () => {
     expect(judgeHealth(subject(), answered, stale([stopped]))).toMatchObject({
       status: "healthy",
       statusReason:
-        "It answers. Docker last reported its container as stopped, but can't be read now",
+        "It answers. Docker last reported its container as stopped, and hasn't been read since",
       container: { state: "exited", stale: true },
     });
     const taken = container({ name: "paper-harvest-client" }, 5612);

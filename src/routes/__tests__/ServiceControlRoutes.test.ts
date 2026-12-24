@@ -26,9 +26,10 @@ vi.mock("../../services/docker/ContainerActions.ts", () => ({
       : null,
 }));
 
-vi.mock("../../services/docker/ContainerRollback.ts", () => ({
-  rollbackToPreviousImage: vi.fn(),
+const held = vi.hoisted(() => ({ inspection: Promise.resolve() }));
+vi.mock("../../services/docker/ImageTags.ts", () => ({
   getPreviousImage: vi.fn(async (_device: unknown, image: string) => {
+    await held.inspection;
     if (image === "web-client") throw new Error("inspect timed out");
     return {
       tag: `${image}:previous`,
@@ -61,12 +62,37 @@ afterAll(() => {
   server.close();
 });
 
-describe("GET /services/rollback-status", () => {
-  it("answers every containerized project in one response, keyed by id", async () => {
-    const response = await fetch(`${base}/services/rollback-status`);
-    const body = (await response.json()) as Record<string, unknown>;
+const getJson = async (path: string) => {
+  const response = await fetch(`${base}${path}`);
+  const body = (await response.json()) as Record<
+    string,
+    { available: boolean }
+  >;
+  return { status: response.status, body };
+};
 
-    expect(response.status).toBe(200);
+describe("GET /services/rollback-status", () => {
+  it("answers at once, while Docker still inspects the images", async () => {
+    const inspected = Promise.withResolvers<void>();
+    held.inspection = inspected.promise;
+    const unread = {
+      available: false,
+      reason: "The previous image has not been read yet",
+    };
+    const { body } = await getJson("/services/rollback-status");
+    expect(body).toMatchObject({ "api-service": unread, "web-client": unread });
+    expect(
+      (await getJson("/services/api-service/rollback-status")).body,
+    ).toEqual(unread);
+    inspected.resolve();
+  });
+
+  it("answers every containerized project in one response, keyed by id", async () => {
+    const body = await vi.waitFor(async () => {
+      const answer = await getJson("/services/rollback-status");
+      expect(answer.body["api-service"].available).toBe(true);
+      return answer.body;
+    });
     expect(Object.keys(body).sort()).toEqual([
       "api-service",
       "remote-bot",
@@ -80,7 +106,7 @@ describe("GET /services/rollback-status", () => {
     // One failing inspect degrades that project only, never the whole batch.
     expect(body["web-client"]).toEqual({
       available: false,
-      reason: "No previous image found",
+      reason: "The previous image could not be read",
     });
     expect(body["remote-bot"]).toEqual({
       available: false,
@@ -91,17 +117,15 @@ describe("GET /services/rollback-status", () => {
 
 describe("GET /services/:id/rollback-status", () => {
   it("answers one project with the same shape", async () => {
-    const response = await fetch(
-      `${base}/services/api-service/rollback-status`,
+    await vi.waitFor(async () =>
+      expect(
+        (await getJson("/services/api-service/rollback-status")).body,
+      ).toMatchObject({ available: true, service: "API" }),
     );
-    expect(await response.json()).toMatchObject({
-      available: true,
-      service: "API",
-    });
   });
 
   it("404s an unknown project", async () => {
-    const response = await fetch(`${base}/services/nope/rollback-status`);
-    expect(response.status).toBe(404);
+    const { status } = await getJson("/services/nope/rollback-status");
+    expect(status).toBe(404);
   });
 });

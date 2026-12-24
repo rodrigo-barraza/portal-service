@@ -39,10 +39,9 @@ function toHealthy(status: HealthVerdict["status"]): boolean | null {
 }
 
 function stoppedSinceMs({ container }: HealthVerdict): number | null {
-  if (container?.state !== "exited" || !container.finishedAt) return null;
-  const finishedAtMs = Date.parse(container.finishedAt);
-  // Docker's "never" is the year 1
-  return finishedAtMs > 0 ? finishedAtMs : null;
+  return container?.state === "exited" && container.finishedAt
+    ? Date.parse(container.finishedAt)
+    : null;
 }
 
 /** Every entry the health rounds watch, with its verdict. */

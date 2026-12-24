@@ -241,7 +241,8 @@ function toHealthContainer(
   { staleDevices }: HealthSurroundings,
 ): HealthContainer | null {
   if (!container) return null;
-  // Docker puts the health check's result in the status text: "Up 2 days (healthy)"
+  // "Up 2 days (healthy)": the list has the health check's result before the
+  // inspect that `lifecycle` comes from
   const healthInStatus = /\((healthy|unhealthy|health: starting)\)/.exec(
     container.status,
   );
@@ -257,7 +258,7 @@ function toHealthContainer(
     startedAt: container.lifecycle?.startedAt ?? null,
     finishedAt: container.lifecycle?.finishedAt ?? null,
     exitCode: container.lifecycle?.exitCode ?? null,
-    protected: container.protected ?? false,
+    protected: container.protected,
     stale: staleDevices.has(container.device),
   };
 }
@@ -364,7 +365,7 @@ export function judgeHealth(
     ...current,
     container,
     statusReason: isStoppedByOldWord
-      ? "It answers. Docker last reported its container as stopped, but can't be read now"
+      ? "It answers. Docker last reported its container as stopped, and hasn't been read since"
       : current.statusReason,
   };
 }

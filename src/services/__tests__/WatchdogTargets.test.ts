@@ -97,13 +97,4 @@ describe("the watchdog's targets", () => {
       { id: "bot", name: "bot", device: { id: "synology", name: "NAS" } },
     ]);
   });
-
-  it("does not take Docker's zero date for the start of an outage", () => {
-    statuses.services = [
-      status("torrents", "down", {
-        container: { state: "exited", finishedAt: "0001-01-01T00:00:00Z" },
-      }),
-    ];
-    expect(WatchdogService.deps.getPullTargets()[0].downSinceMs).toBeNull();
-  });
 });
