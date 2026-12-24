@@ -332,6 +332,7 @@ async function putBack(
 ): Promise<string> {
   const { device, container, timing } = plan;
   const left = await clearReplacement(plan, replacementId);
+  const remains = left.seen === "gone" ? "" : leftBehind(left.name);
   const holder = (await giveName(plan, container.id, container.name))
     ? { Id: container.id }
     : await lookAt(device, container.name, timing.pollMs);
@@ -341,7 +342,7 @@ async function putBack(
       ? container.name
       : await currentHandle(plan, container.id);
   if (holderId && ![container.id, replacementId].includes(holderId)) {
-    return `Another container has taken the name ${container.name} meanwhile, so the original was left stopped as ${name}.`;
+    return `Another container has taken the name ${container.name} meanwhile, so the original was left stopped as ${name}.${remains}`;
   }
 
   if (plan.wasRunning && !isKnownToRest(left.seen)) {
@@ -352,14 +353,14 @@ async function putBack(
     return `${reason}, so the original was not started again. Remove ${left.name}, then start ${name}.`;
   }
   if (plan.wasRunning && holder === "unknown") {
-    return `Docker does not tell what is called ${container.name} now, so the original was not started again. Find that out, then start ${name}.`;
+    return `Docker does not tell what is called ${container.name} now, so the original was not started again. Find that out, then start ${name}.${remains}`;
   }
 
   const notes = [
     name === container.name
       ? ""
       : ` It did not get its name back: look for ${name}.`,
-    left.seen === "gone" ? "" : leftBehind(left.name),
+    remains,
   ].join("");
   if (!plan.wasRunning) {
     return `The original is back, stopped as it was.${notes}`;

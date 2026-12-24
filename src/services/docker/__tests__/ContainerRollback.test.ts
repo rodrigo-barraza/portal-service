@@ -469,6 +469,23 @@ describe("a rollback that fails", () => {
     expect(original.running).toBe(false);
   });
 
+  it("tells of the replacement it could not remove, whoever has the name", async () => {
+    engine.images.get("sha-old")!.onStart = (container) => {
+      container.running = false;
+    };
+    engine.before = (call) => {
+      if (isOfReplacement(call, /^DELETE .containers/)) {
+        engine.failures[call] = "status";
+        engine.failures[`POST /containers/${original.id}/rename`] = "status";
+        engine.failures[`GET /containers/${NAME}/json`] = "timeout";
+      }
+    };
+    await expect(rollback()).rejects.toThrow(
+      /Find that out, then start notes-service-rollback-old-\w+\. The failed replacement could not be removed: delete notes-service-rollback-new-\w+, or Docker may start it again\./,
+    );
+    expect(original.running).toBe(false);
+  });
+
   it("starts the original again after a stop whose answer was lost", async () => {
     engine.failures["POST /containers/:ref/stop"] = "timeout-after";
     await expect(rollback()).rejects.toThrow(/back and running/);
