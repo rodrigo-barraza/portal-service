@@ -3,6 +3,96 @@ import type { DeviceEntry, DeviceSpecs } from "../../types.ts";
 import { DockerClient } from "../../wrappers/DockerClient.ts";
 import { readVolume } from "./HostReader.ts";
 
+/** What `/system/df` says Docker's images, volumes, build cache and containers take. */
+function diskUse(diskFreeStats: Record<string, unknown>) {
+  const imagesMapped = (
+    (diskFreeStats.Images as Record<string, unknown>[]) || []
+  ).map((imageEntry: Record<string, unknown>) => ({
+    id: (imageEntry.Id as string)?.substring(0, 12) || "unknown",
+    tags: (imageEntry.RepoTags as string[]) || [],
+    size: (imageEntry.Size as number) || 0,
+    sharedSize: (imageEntry.SharedSize as number) || 0,
+    created: (imageEntry.Created as number) || 0,
+    containers: (imageEntry.Containers as number) || 0,
+  }));
+
+  const totalImageSize = imagesMapped.reduce(
+    (sum, image) => sum + image.size,
+    0,
+  );
+  const totalImageShared = imagesMapped.reduce(
+    (sum, image) => sum + image.sharedSize,
+    0,
+  );
+
+  const volumesMapped = (
+    (diskFreeStats.Volumes as Record<string, unknown>[]) || []
+  ).map((volumeEntry: Record<string, unknown>) => ({
+    name: volumeEntry.Name as string,
+    driver: volumeEntry.Driver as string,
+    size: (volumeEntry.UsageData as Record<string, number>)?.Size || 0,
+    refCount: (volumeEntry.UsageData as Record<string, number>)?.RefCount || 0,
+  }));
+
+  const totalVolumeSize = volumesMapped.reduce(
+    (sum, volume) => sum + volume.size,
+    0,
+  );
+
+  const buildCacheEntries =
+    (diskFreeStats.BuildCache as Record<string, unknown>[]) || [];
+  const totalBuildCacheSize = buildCacheEntries.reduce(
+    (sum, entry) => sum + ((entry.Size as number) || 0),
+    0,
+  );
+
+  const containersDiskFree = (
+    (diskFreeStats.Containers as Record<string, unknown>[]) || []
+  ).map((containerEntry: Record<string, unknown>) => ({
+    id: (containerEntry.Id as string)?.substring(0, 12) || "unknown",
+    names: (containerEntry.Names as string[]) || [],
+    sizeRw: (containerEntry.SizeRw as number) || 0,
+    sizeRootFs: (containerEntry.SizeRootFs as number) || 0,
+    state: containerEntry.State as string,
+  }));
+
+  const totalContainerWritableSize = containersDiskFree.reduce(
+    (sum, container) => sum + container.sizeRw,
+    0,
+  );
+
+  return {
+    images: {
+      count: imagesMapped.length,
+      totalSize: totalImageSize,
+      sharedSize: totalImageShared,
+      items: imagesMapped
+        .sort((firstImage, secondImage) => secondImage.size - firstImage.size)
+        .slice(0, 20),
+    },
+    volumes: {
+      count: volumesMapped.length,
+      totalSize: totalVolumeSize,
+      items: volumesMapped.sort(
+        (firstVolume, secondVolume) => secondVolume.size - firstVolume.size,
+      ),
+    },
+    buildCache: {
+      count: buildCacheEntries.length,
+      totalSize: totalBuildCacheSize,
+    },
+    containers: {
+      count: containersDiskFree.length,
+      totalWritableSize: totalContainerWritableSize,
+    },
+    totalReclaimable:
+      totalImageSize +
+      totalVolumeSize +
+      totalBuildCacheSize +
+      totalContainerWritableSize,
+  };
+}
+
 export class DockerSystemHelper {
   /**
    * Lightweight hardware specs from Docker's /info only — skips the
@@ -45,63 +135,6 @@ export class DockerSystemHelper {
     const infoParsed = JSON.parse(infoResponseBody);
     const diskFreeStats = JSON.parse(diskFreeResponseBody);
 
-    const imagesMapped = (
-      (diskFreeStats.Images as Record<string, unknown>[]) || []
-    ).map((imageEntry: Record<string, unknown>) => ({
-      id: (imageEntry.Id as string)?.substring(0, 12) || "unknown",
-      tags: (imageEntry.RepoTags as string[]) || [],
-      size: (imageEntry.Size as number) || 0,
-      sharedSize: (imageEntry.SharedSize as number) || 0,
-      created: (imageEntry.Created as number) || 0,
-      containers: (imageEntry.Containers as number) || 0,
-    }));
-
-    const totalImageSize = imagesMapped.reduce(
-      (sum, image) => sum + image.size,
-      0,
-    );
-    const totalImageShared = imagesMapped.reduce(
-      (sum, image) => sum + image.sharedSize,
-      0,
-    );
-
-    const volumesMapped = (
-      (diskFreeStats.Volumes as Record<string, unknown>[]) || []
-    ).map((volumeEntry: Record<string, unknown>) => ({
-      name: volumeEntry.Name as string,
-      driver: volumeEntry.Driver as string,
-      size: (volumeEntry.UsageData as Record<string, number>)?.Size || 0,
-      refCount:
-        (volumeEntry.UsageData as Record<string, number>)?.RefCount || 0,
-    }));
-
-    const totalVolumeSize = volumesMapped.reduce(
-      (sum, volume) => sum + volume.size,
-      0,
-    );
-
-    const buildCacheEntries =
-      (diskFreeStats.BuildCache as Record<string, unknown>[]) || [];
-    const totalBuildCacheSize = buildCacheEntries.reduce(
-      (sum, entry) => sum + ((entry.Size as number) || 0),
-      0,
-    );
-
-    const containersDiskFree = (
-      (diskFreeStats.Containers as Record<string, unknown>[]) || []
-    ).map((containerEntry: Record<string, unknown>) => ({
-      id: (containerEntry.Id as string)?.substring(0, 12) || "unknown",
-      names: (containerEntry.Names as string[]) || [],
-      sizeRw: (containerEntry.SizeRw as number) || 0,
-      sizeRootFs: (containerEntry.SizeRootFs as number) || 0,
-      state: containerEntry.State as string,
-    }));
-
-    const totalContainerWritableSize = containersDiskFree.reduce(
-      (sum, container) => sum + container.sizeRw,
-      0,
-    );
-
     return {
       deviceId,
       serverVersion: infoParsed.ServerVersion,
@@ -120,38 +153,7 @@ export class DockerSystemHelper {
       hostDisk: deviceEntry.dockerApi?.startsWith("unix://")
         ? await readVolume("/")
         : null,
-      disk: {
-        images: {
-          count: imagesMapped.length,
-          totalSize: totalImageSize,
-          sharedSize: totalImageShared,
-          items: imagesMapped
-            .sort(
-              (firstImage, secondImage) => secondImage.size - firstImage.size,
-            )
-            .slice(0, 20),
-        },
-        volumes: {
-          count: volumesMapped.length,
-          totalSize: totalVolumeSize,
-          items: volumesMapped.sort(
-            (firstVolume, secondVolume) => secondVolume.size - firstVolume.size,
-          ),
-        },
-        buildCache: {
-          count: buildCacheEntries.length,
-          totalSize: totalBuildCacheSize,
-        },
-        containers: {
-          count: containersDiskFree.length,
-          totalWritableSize: totalContainerWritableSize,
-        },
-        totalReclaimable:
-          totalImageSize +
-          totalVolumeSize +
-          totalBuildCacheSize +
-          totalContainerWritableSize,
-      },
+      disk: diskUse(diskFreeStats),
       fetchedAt: new Date().toISOString(),
     };
   }
