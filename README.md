@@ -42,7 +42,7 @@ src/
 | `GET` | `/stats/containers` · `/stats/containers/history` · `/stats/containers/metrics` | Every container with its state and figures, and how fresh each Docker host's reading is (`devices`) · the latest samples in memory · persisted 30 s samples (7-day TTL). Memory is as `docker stats` counts it: without the file cache that is not in active use. The machines' own figures are in `/stats/host` |
 | `GET` | `/stats/host` | The machine this service runs on: processor, load, memory, swap and volume. Any other Docker host: core count and total memory only, as Docker tells them; the used part, load, swap and volume are `null` |
 | `GET` | `/stats/system` · `/stats/storage` | Docker disk usage, walked in the background soon after the start and every 6 h (`collectedAt`) · MinIO bucket totals |
-| `POST` | `/stats/invalidate` | Have the container lists read anew by the next request |
+| `POST` | `/stats/invalidate` | Read the container lists anew |
 | `GET` | `/logs` · `/logs/:container` | Loggable containers · SSE log stream (`?tail&follow=1&level&search&since&device`) |
 | `GET` | `/integrations` | Configured third-party keys (configured flag + 8-hex SHA-256 fingerprint only) |
 | `GET` / `DELETE` | `/object-store/…` | Buckets (+ SSE stream), objects, stat, download (Range), search, delete |
@@ -55,10 +55,12 @@ A stop, restart or rollback of the portal's own container answers `409`, since
 nothing would be left to finish it. So does any action on a container that
 another action is still working on.
 
-The `/stats` routes answer from the last reading and say how old it is; they do
-not wait for a Docker that is slow. Only a device that was never read, or whose
-containers were just acted on, is waited for, for two seconds at most.
-`/stats/system` waits longer once: for the first walk after a start.
+No `GET` of these figures waits for Docker. Each answers from the last reading
+and says how old it is; a device that was never read is named with "Docker has
+not been read yet.", and one whose containers were changed since is `stale`. An
+action waits up to 1.5 s for the new readings before it answers, as does
+`/stats/invalidate`, so the next `GET` shows its result. Before the first walk
+of the disk `/stats/system` answers `503` with a `Retry-After`.
 
 ## Access
 

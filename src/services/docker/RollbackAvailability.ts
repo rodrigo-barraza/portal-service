@@ -8,7 +8,7 @@ import { getErrorMessage, minutes } from "@rodrigo-barraza/utilities-library";
 import { PROJECTS } from "../../config.ts";
 import type { ProjectEntry } from "../../types.ts";
 import logger from "../../utils/logger.ts";
-import { BackgroundReading, waitAtMost } from "./BackgroundReading.ts";
+import { BackgroundReading } from "./BackgroundReading.ts";
 import type { DockerTarget } from "./ContainerGuard.ts";
 import { resolveDockerDevice } from "./ContainerActions.ts";
 import { stateOf } from "./DeviceStates.ts";
@@ -82,9 +82,19 @@ function look(
   return { reading, refreshed };
 }
 
-/** An action touched the container: its image is read again when next asked for. */
+/** An action touched the container: what was read before it is not offered any more. */
 export function expireRollback(target: DockerTarget, imageName: string): void {
   known.get(keyOf(target, imageName))?.reading.expire();
+}
+
+/** Wait for an image that is due to be read; one that no project has never is. */
+export async function refreshRollback(
+  target: DockerTarget,
+  imageName: string,
+): Promise<void> {
+  if (known.has(keyOf(target, imageName))) {
+    await look(target, imageName).refreshed;
+  }
 }
 
 /** Read what is due, and forget what no project has any more. */
@@ -99,10 +109,12 @@ export function refreshRollbacks(): void {
   for (const key of known.keys()) if (!wanted.has(key)) known.delete(key);
 }
 
-/** Whether a project's container has a `:previous` image to roll back to. */
-export async function rollbackStatusOf(
-  service: ProjectEntry,
-): Promise<RollbackStatus> {
+/**
+ * Whether a project's container has a `:previous` image to roll back to, as
+ * last read. The tags may have moved with a change made since: what was
+ * read before it could name another image than a rollback would install.
+ */
+export function rollbackStatusOf(service: ProjectEntry): RollbackStatus {
   const { dockerProject } = service;
   if (!dockerProject) {
     return { available: false, reason: "Not a containerized service" };
@@ -112,15 +124,13 @@ export async function rollbackStatusOf(
     return { available: false, reason: "No Docker API configured" };
   }
 
-  const { reading, refreshed } = look(target, dockerProject);
-  if (refreshed && reading.isUnanswered) await waitAtMost(refreshed);
-
-  if (reading.readAt === 0) {
+  const { reading } = look(target, dockerProject);
+  if (reading.isOutdated) {
     return {
       available: false,
-      reason: reading.error
-        ? "The previous image could not be read"
-        : "The previous image has not been read yet",
+      reason: reading.isUnanswered
+        ? "The previous image has not been read yet"
+        : "The previous image could not be read",
     };
   }
   if (!reading.value) {

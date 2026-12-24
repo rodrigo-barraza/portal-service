@@ -38,9 +38,9 @@ vi.mock("../../config.ts", () => ({
     },
   },
 }));
-const expireLists = vi.hoisted(() => vi.fn());
+const renewLists = vi.hoisted(() => vi.fn());
 vi.mock("../../services/DockerStatsService.ts", () => ({
-  default: { expireLists },
+  default: { renewLists },
 }));
 vi.mock("../../services/ServiceRegistryService.ts", () => ({
   default: { scheduleRecheck: vi.fn() },
@@ -71,7 +71,7 @@ beforeEach(() => {
   resetOwnContainer([]);
   engine.add({ name: "portal-service", image: "sha" });
   engine.add({ name: "notes-service", image: "sha" });
-  expireLists.mockClear();
+  renewLists.mockClear();
 });
 
 const post = async (path: string) => {
@@ -98,22 +98,44 @@ describe("the portal's own container", () => {
   });
 });
 
-describe("what an action leaves to be read again", () => {
-  it("is the list and what can be rolled back, by either road", async () => {
-    const offered = async () => {
-      const response = await fetch(`${base}/services/notes/rollback-status`);
-      return ((await response.json()) as { available: boolean }).available;
-    };
+describe("what an action reads anew before it answers", () => {
+  const rollbackStatus = async () => {
+    const response = await fetch(`${base}/services/notes/rollback-status`);
+    return (await response.json()) as { available: boolean; reason?: string };
+  };
+
+  beforeEach(async () => {
     engine.images.set("sha-old", { config: {} });
-    expect(await offered()).toBe(false);
+    await vi.waitFor(async () =>
+      expect((await rollbackStatus()).reason).toBe("No previous image found"),
+    );
+  });
+
+  it("is the list and what can be rolled back, by either road", async () => {
     engine.tags.set("notes-service:previous", "sha-old");
-    expect(await offered()).toBe(false);
+    expect((await rollbackStatus()).available).toBe(false);
     await post("/containers/notes-service/restart?device=synology");
-    expect(await offered()).toBe(true);
+    expect((await rollbackStatus()).available).toBe(true);
+
     engine.tags.delete("notes-service:previous");
-    await post("/services/notes/restart");
-    expect(await offered()).toBe(false);
-    expect(expireLists.mock.calls).toEqual([["synology"], ["synology"]]);
+    expect((await rollbackStatus()).available).toBe(true);
+    // One that is refused, too
+    expect((await post("/services/notes/rollback")).status).toBe(400);
+    expect((await rollbackStatus()).available).toBe(false);
+    expect(renewLists.mock.calls).toEqual([["synology"], ["synology"]]);
+  });
+
+  it("does not keep the answer back for long", async () => {
+    renewLists.mockReturnValueOnce(new Promise(() => {}));
+    const startedAt = Date.now();
+    expect((await post("/services/notes/restart")).status).toBe(200);
+    const tookMs = Date.now() - startedAt;
+    expect(tookMs).toBeGreaterThan(1400);
+    expect(tookMs).toBeLessThan(2500);
+    // What was read before the action is not offered meanwhile
+    expect((await rollbackStatus()).reason).toBe(
+      "The previous image has not been read yet",
+    );
   });
 });
 
@@ -150,6 +172,6 @@ describe("two roads to one container", () => {
         message: "Container stopped",
       },
     });
-    expect(expireLists).toHaveBeenCalledWith("synology");
+    expect(renewLists).toHaveBeenCalledWith("synology");
   });
 });

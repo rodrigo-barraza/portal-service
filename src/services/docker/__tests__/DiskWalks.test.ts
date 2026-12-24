@@ -3,17 +3,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hosts = await vi.hoisted(() => import("./FakeDockerHosts.ts"));
-const {
-  AWAY,
-  NAS,
-  countCalls,
-  docker,
-  dockerWith,
-  except,
-  hangs,
-  isDone,
-  settle,
-} = hosts;
+const { AWAY, NAS, countCalls, docker, dockerWith, except, hangs, settle } =
+  hosts;
 
 vi.mock("../../../config.ts", () => hosts.config);
 vi.mock("../../../wrappers/DockerClient.ts", () => hosts.dockerClientModule);
@@ -53,36 +44,63 @@ const timesOut = () => {
   throw new errors.DockerTimeoutError(90_000);
 };
 
+const NOT_YET = "The disk has not been measured yet.";
+const AT_START = { collectedAt: "2026-12-23T21:00:00.000Z" };
+
 describe("a walk of the disk", () => {
-  it("is never begun by a request, which joins the first one planned", async () => {
-    const one = service.getSystemInfo(NAS);
-    const all = service.getAllSystemInfo();
-    expect(await isDone(Promise.race([one, all]))).toBe(false);
+  it("is not waited for: before the first there is nothing to show", async () => {
+    expect(() => service.getSystemInfo(NAS)).toThrow(NOT_YET);
+    expect(() => service.getAllSystemInfo()).toThrow(NOT_YET);
+    docker.answers[NAS] = withDisk(() => hangs(""));
+    await start();
+    expect(walks()).toBe(1);
+    expect(() => service.getSystemInfo(NAS)).toThrow(NOT_YET);
+    // One that is away does not make the answer a failure
+    expect(() => service.getAllSystemInfo()).toThrow(NOT_YET);
+  });
+
+  it("is only ever begun by the timer", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setInterval", "clearInterval"],
+      now: Date.UTC(2026, 11, 23, 21),
+    });
+    service.startCollector();
+    await settle();
+    // The list is in, so the disk is due; somebody opens the page.
+    service.noteDemand();
+    await service.getAll();
+    expect(() => service.getSystemInfo(NAS)).toThrow(NOT_YET);
+    await service.renewLists();
+    await settle();
     expect(walks()).toBe(0);
 
+    vi.advanceTimersByTime(5000);
+    await settle();
+    expect(walks()).toBe(1);
+    service.stopCollector();
+  });
+
+  it("is shown with its time, and the devices without one are named", async () => {
     await start();
-    await expect(one).resolves.toMatchObject({
+    expect(service.getSystemInfo(NAS)).toMatchObject({
       deviceId: NAS,
-      collectedAt: "2026-12-23T21:00:00.000Z",
+      ...AT_START,
     });
-    await expect(all).resolves.toEqual({
+    expect(service.getAllSystemInfo()).toEqual({
       systems: [
         expect.objectContaining({
           deviceId: NAS,
           deviceName: "Synology NAS",
-          collectedAt: "2026-12-23T21:00:00.000Z",
+          ...AT_START,
         }),
       ],
       failures: ["Workstation 2: Docker refused the connection."],
     });
-    expect(walks()).toBe(1);
   });
 
-  it("is taken every six hours, whoever asks in between", async () => {
+  it("is taken every six hours", async () => {
     await start();
     pass(359);
-    service.expireLists();
-    await service.getSystemInfo(NAS);
     await tick();
     expect(walks()).toBe(1);
     pass(1);
@@ -92,7 +110,6 @@ describe("a walk of the disk", () => {
 
   it("leaves the last one in place while it runs, and when it fails", async () => {
     await start();
-    const last = { collectedAt: "2026-12-23T21:00:00.000Z" };
     let fail = () => {};
     docker.answers[NAS] = withDisk(
       () =>
@@ -103,10 +120,10 @@ describe("a walk of the disk", () => {
     pass(360);
     await tick();
     expect(walks()).toBe(2);
-    await expect(service.getSystemInfo(NAS)).resolves.toMatchObject(last);
+    expect(service.getSystemInfo(NAS)).toMatchObject(AT_START);
     fail();
     await settle();
-    await expect(service.getSystemInfo(NAS)).resolves.toMatchObject(last);
+    expect(service.getSystemInfo(NAS)).toMatchObject(AT_START);
   });
 
   it("waits until the disk before it is done", async () => {
@@ -126,14 +143,14 @@ describe("a walk of the disk", () => {
   it("is tried again half an hour after it failed", async () => {
     docker.answers[NAS] = withDisk(timesOut);
     await start();
-    const failure = {
+    const failure = expect.objectContaining({
       statusCode: 502,
       message: expect.stringContaining(
         "Synology NAS: Docker did not answer in time.",
       ),
-    };
-    await expect(service.getAllSystemInfo()).rejects.toMatchObject(failure);
-    await expect(service.getSystemInfo(NAS)).rejects.toMatchObject(failure);
+    });
+    expect(() => service.getAllSystemInfo()).toThrow(failure);
+    expect(() => service.getSystemInfo(NAS)).toThrow(failure);
 
     docker.answers[NAS] = dockerWith([]);
     pass(29);
@@ -141,38 +158,34 @@ describe("a walk of the disk", () => {
     expect(walks()).toBe(1);
     pass(1);
     await tick();
-    await expect(service.getSystemInfo(NAS)).resolves.toMatchObject({
-      deviceId: NAS,
-    });
+    expect(service.getSystemInfo(NAS)).toMatchObject({ deviceId: NAS });
   });
 
   it("is taken as soon as a device that was away is back", async () => {
     await start();
-    await expect(service.getSystemInfo(AWAY)).rejects.toMatchObject({
-      message: expect.stringContaining("Docker refused the connection."),
-    });
+    expect(() => service.getSystemInfo(AWAY)).toThrow(
+      /Docker refused the connection\./,
+    );
     expect(walks(AWAY)).toBe(0);
     docker.answers[AWAY] = dockerWith([]);
     pass(1);
     await tick();
     await tick();
-    await expect(service.getSystemInfo(AWAY)).resolves.toMatchObject({
-      deviceId: AWAY,
-    });
+    expect(service.getSystemInfo(AWAY)).toMatchObject({ deviceId: AWAY });
   });
 
   it("is not shown for another Docker under the same device", async () => {
     docker.answers[AWAY] = dockerWith([]);
     await start();
-    await service.getSystemInfo(AWAY);
+    expect(service.getSystemInfo(AWAY)).toMatchObject({ deviceId: AWAY });
     hosts.moveWorkstation();
     docker.answers.replacement = hangs;
-    expect(await isDone(service.getSystemInfo(AWAY))).toBe(false);
+    expect(() => service.getSystemInfo(AWAY)).toThrow(NOT_YET);
   });
 
-  it("is not looked for on a device without a Docker", async () => {
-    await expect(service.getSystemInfo("raspi")).rejects.toMatchObject({
-      statusCode: 404,
-    });
+  it("is not looked for on a device without a Docker", () => {
+    expect(() => service.getSystemInfo("raspi")).toThrow(
+      expect.objectContaining({ statusCode: 404 }),
+    );
   });
 });

@@ -1,9 +1,9 @@
 // ─── Docker Stats ───────────────────────────────────────────
 // Every Docker host's containers, and the machines themselves. One timer
 // takes the figures, plans the disk walks and keeps the rollback status;
-// a request is answered from the last readings, with their age. A device
-// that does not answer keeps its last reading, marked stale, and is asked
-// less and less often.
+// a request is answered from the last readings, with their age, and never
+// waits for Docker. A device that does not answer keeps its last reading,
+// marked stale, and is asked less and less often.
 
 import { getErrorMessage, seconds } from "@rodrigo-barraza/utilities-library";
 import type {
@@ -20,10 +20,7 @@ import { describeDockerError } from "../wrappers/DockerErrors.ts";
 import ContainerMetricsService, {
   PERSIST_INTERVAL_MS,
 } from "./ContainerMetricsService.ts";
-import {
-  waitAtMost,
-  type BackgroundReading,
-} from "./docker/BackgroundReading.ts";
+import { waitAtMost } from "./docker/BackgroundReading.ts";
 import type { DockerTarget } from "./docker/ContainerGuard.ts";
 import {
   dockerTargets,
@@ -90,18 +87,19 @@ function isLocal(device: DeviceEntry): boolean {
 export default class DockerStatsService {
   /**
    * Every container of the Docker hosts (or of one), by name, as they were
-   * last seen. `newest` is for a caller that misses one: it waits a moment
-   * for a list taken now.
+   * last seen: none of a device that was never read. `newest` is for a
+   * caller that misses one: it waits a moment for a list taken now.
    */
   public static async getAll(
     deviceId?: string,
     { newest = false }: { newest?: boolean } = {},
   ): Promise<ContainerStats[]> {
-    await Promise.all(
+    const refreshed = Promise.all(
       dockerTargets(deviceId).map((target) =>
         DockerStatsService._refreshList(target, newest),
       ),
     );
+    if (newest) await waitAtMost(refreshed);
     return dockerTargets(deviceId)
       .flatMap((target) => stateOf(target).collector.containers(target.device))
       .sort(byName);
@@ -129,14 +127,10 @@ export default class DockerStatsService {
   public static noteDemand(): void {
     const wasIdle = isIdle();
     lastDemandAt = Date.now();
-    if (wasIdle && collectorTimer) DockerStatsService._tick();
+    if (wasIdle && collectorTimer) DockerStatsService._takeRounds();
   }
 
-  /**
-   * Have a new list taken when the served one is no longer fresh. Nobody
-   * waits for it, but for the two cases with nothing true to show: no answer
-   * yet, or none since an action.
-   */
+  /** Have a new list taken when the served one is no longer fresh. */
   private static async _refreshList(
     target: DockerTarget,
     newest: boolean,
@@ -146,8 +140,7 @@ export default class DockerStatsService {
       !collector.isUnanswered &&
       Date.now() - collector.listedAt <= LIST_FRESH_MS;
     if ((isFresh && !newest) || collector.isBackingOff) return;
-    const refreshed = collector.list(target.device);
-    if (newest || collector.isUnanswered) await waitAtMost(refreshed);
+    await collector.list(target.device);
   }
 
   /** Take one device's figures, and keep them for the charts. */
@@ -211,11 +204,16 @@ export default class DockerStatsService {
     );
   }
 
-  /** The containers were changed: the next request waits a moment for a new list. */
-  public static expireLists(deviceId?: string): void {
+  /**
+   * The containers were changed: the lists held are stale from now on. Who
+   * changed them waits a moment for new ones, so that the next request finds
+   * them there.
+   */
+  public static async renewLists(deviceId?: string): Promise<void> {
     for (const target of dockerTargets(deviceId)) {
       stateOf(target).collector.expire();
     }
+    await DockerStatsService.getAll(deviceId, { newest: true });
   }
 
   /** Start collecting; index.ts stops it on shutdown. */
@@ -237,8 +235,16 @@ export default class DockerStatsService {
     collectorTimer = null;
   }
 
-  /** Look at every device that is due, not still busy, and not backing off. */
+  /** The timer's work. The disks are walked from here alone. */
   public static _tick(): void {
+    forgetRemovedDevices();
+    DockerStatsService._takeRounds();
+    refreshRollbacks();
+    void walkDueDisks();
+  }
+
+  /** Look at every device that is due, not still busy, and not backing off. */
+  private static _takeRounds(): void {
     const now = Date.now();
     const interval = isIdle() ? IDLE_COLLECT_INTERVAL_MS : COLLECT_INTERVAL_MS;
     const isDue = (last: number) => now - last >= interval - TIMER_SLACK_MS;
@@ -247,61 +253,49 @@ export default class DockerStatsService {
       hostSampledAt = now;
       void hostReader.read(0);
     }
-    forgetRemovedDevices();
     for (const target of dockerTargets()) {
       const { collector } = stateOf(target);
       if (collector.busy || collector.isBackingOff) continue;
       if (isDue(collector.roundAt)) void DockerStatsService._collect(target);
     }
-    refreshRollbacks();
-    void walkDueDisks();
   }
 
   // ── Machines ──────────────────────────────────────────────
 
-  /** A device's specs as last read; a new reading is begun when it is due. */
-  private static _specsOf(
+  /** Have a device's specs read again when that is due. */
+  private static async _refreshSpecs(
     { device }: DockerTarget,
     { specs, collector }: DeviceState,
-  ): {
-    specs: BackgroundReading<DeviceSpecs>;
-    refreshed: Promise<void> | null;
-  } {
-    const isDue =
-      !collector.isBackingOff &&
-      specs.isDue(SPECS_REFRESH_AFTER_MS, SPECS_RETRY_AFTER_MS);
-    const refreshed = isDue
-      ? specs.refresh(() =>
-          limitDockerCalls(
-            device,
-            () =>
-              DockerSystemHelper.getSpecsForDevice(device, SPECS_TIMEOUT_MS),
-            { urgent: true },
-          ),
-        )
-      : null;
-    return { specs, refreshed };
+  ): Promise<void> {
+    if (
+      collector.isBackingOff ||
+      !specs.isDue(SPECS_REFRESH_AFTER_MS, SPECS_RETRY_AFTER_MS)
+    ) {
+      return;
+    }
+    await specs.refresh(() =>
+      limitDockerCalls(
+        device,
+        () => DockerSystemHelper.getSpecsForDevice(device, SPECS_TIMEOUT_MS),
+        { urgent: true },
+      ),
+    );
   }
 
-  /** The same for a request: it waits a moment where there are none yet. */
-  private static async _awaitSpecs(
-    target: DockerTarget,
-  ): Promise<BackgroundReading<DeviceSpecs>> {
-    const { specs, refreshed } = DockerStatsService._specsOf(
-      target,
-      stateOf(target),
-    );
-    if (refreshed && specs.isUnanswered) await waitAtMost(refreshed);
-    return specs;
+  /** The same for a request, which takes them as last read. */
+  private static _specsOf(target: DockerTarget): DeviceState["specs"] {
+    const state = stateOf(target);
+    void DockerStatsService._refreshSpecs(target, state);
+    return state.specs;
   }
 
   private static async _readHostMemory(
     target: DockerTarget,
     state: DeviceState,
   ): Promise<number | null> {
-    const { specs, refreshed } = DockerStatsService._specsOf(target, state);
-    if (specs.readAt === 0) await refreshed;
-    return specs.value?.memoryBytes || null;
+    const refreshed = DockerStatsService._refreshSpecs(target, state);
+    if (state.specs.readAt === 0) await refreshed;
+    return state.specs.value?.memoryBytes || null;
   }
 
   /**
@@ -309,54 +303,45 @@ export default class DockerStatsService {
    * whose Docker has not given any are absent from the result.
    */
   public static async getDeviceSpecs(): Promise<Record<string, DeviceSpecs>> {
-    const readings = await Promise.all(
-      dockerTargets().map(
-        async (target) =>
-          [target.id, await DockerStatsService._awaitSpecs(target)] as const,
-      ),
-    );
     return Object.fromEntries(
-      readings.flatMap(([id, { value }]) => (value ? [[id, value]] : [])),
+      dockerTargets().flatMap((target) => {
+        const { value } = DockerStatsService._specsOf(target);
+        return value ? [[target.id, value]] : [];
+      }),
     );
   }
 
-  /** The machines themselves, without a walk of Docker's disk. */
-  public static getHosts(): Promise<HostReading[]> {
-    return Promise.all(
-      dockerTargets().map((target) =>
-        isLocal(target.device)
-          ? DockerStatsService._readLocalHost(target)
-          : DockerStatsService._readRemoteHost(target),
-      ),
+  /** The machines themselves, as last read. */
+  public static getHosts(): HostReading[] {
+    return dockerTargets().map((target) =>
+      isLocal(target.device)
+        ? DockerStatsService._readLocalHost(target)
+        : DockerStatsService._readRemoteHost(target),
     );
   }
 
-  private static async _readLocalHost({
-    id,
-    device,
-  }: DockerTarget): Promise<HostReading> {
-    const refreshed = hostReader.read(COLLECT_INTERVAL_MS);
-    if (!hostReader.last) await waitAtMost(refreshed);
-    const figures = hostReader.last ?? NO_FIGURES;
+  private static _readLocalHost({ id, device }: DockerTarget): HostReading {
+    void hostReader.read(COLLECT_INTERVAL_MS);
+    const { last } = hostReader;
+    const figures = last ?? NO_FIGURES;
     const reachable = figures.memory !== null || figures.cores !== null;
+    const reason = last
+      ? "This machine's own figures cannot be read from here."
+      : "This machine has not been read yet.";
     return {
       deviceId: id,
       name: device.name,
       scope: "host",
       reachable,
-      error: reachable
-        ? null
-        : "This machine's own figures cannot be read from here.",
+      error: reachable ? null : reason,
       ...figures,
     };
   }
 
   /** Docker's API tells a machine's cores and memory, and nothing of their use. */
-  private static async _readRemoteHost(
-    target: DockerTarget,
-  ): Promise<HostReading> {
+  private static _readRemoteHost(target: DockerTarget): HostReading {
     const { collector } = stateOf(target);
-    const { value, error } = await DockerStatsService._awaitSpecs(target);
+    const { value, error } = DockerStatsService._specsOf(target);
     const identity = {
       deviceId: target.id,
       name: target.device.name,
@@ -364,12 +349,12 @@ export default class DockerStatsService {
     };
     // The specs may be from before it went away.
     if (!value || collector.isAway) {
+      const reason =
+        error === null ? DOCKER_NOT_READ_YET : describeDockerError(error);
       return {
         ...identity,
         reachable: false,
-        error:
-          collector.error ??
-          (error === null ? DOCKER_NOT_READ_YET : describeDockerError(error)),
+        error: collector.isAway ? collector.error : reason,
         ...NO_FIGURES,
       };
     }

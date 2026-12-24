@@ -95,6 +95,7 @@ describe("the containers", () => {
       listed("portal-service"),
     ]);
     docker.answers[AWAY] = dockerWith([listed("portal-service")]);
+    await tick();
     const all = await service.getAll();
     expect(
       all.map((container) => [
@@ -184,9 +185,7 @@ describe("the containers", () => {
       listed("notes", "exited", "Exited (0) 1 second ago"),
     ]);
     expect((await byName("notes")).state).toBe("running");
-    pass(1);
-    service.expireLists(NAS);
-    pass(1);
+    await service.renewLists(NAS);
     expect(await byName("notes")).toMatchObject({
       state: "exited",
       statsAvailable: false,
@@ -214,6 +213,7 @@ describe("the containers", () => {
 describe("a device that does not answer", () => {
   it("is named, with a plain reason, beside those that do", async () => {
     docker.answers[NAS] = dockerWith([listed("notes")]);
+    await tick();
     await expect(service.getAll()).resolves.toHaveLength(1);
     expect(service.getDeviceReadings()).toEqual([
       {
@@ -347,9 +347,15 @@ describe("the collector", () => {
 });
 
 describe("the machines", () => {
+  /** The kernel's files take their own time. */
+  const ownFigures = () =>
+    vi.waitFor(() => expect(service.getHosts()[0].reachable).toBe(true));
+
   it("reads its own from the kernel and another's from Docker", async () => {
     docker.answers[AWAY] = dockerWith([]);
-    const [nas, workstation, ...others] = await service.getHosts();
+    await tick();
+    await ownFigures();
+    const [nas, workstation, ...others] = service.getHosts();
     expect(others).toEqual([]);
     expect(nas).toMatchObject({
       deviceId: NAS,
@@ -377,14 +383,36 @@ describe("the machines", () => {
     expect(countCalls("/system/df")).toBe(0);
   });
 
+  it("says so of one that was never read", async () => {
+    docker.answers[AWAY] = hangs;
+    expect(service.getHosts()).toMatchObject([
+      { reachable: false, error: "This machine has not been read yet." },
+      { reachable: false, error: "Docker has not been read yet." },
+    ]);
+    await expect(service.getDeviceSpecs()).resolves.toEqual({});
+  });
+
+  it("gives the reason as soon as one refuses, before there is a list", async () => {
+    docker.answers[AWAY] = except("/containers/json", hangs, refuses);
+    service.getHosts();
+    await tick();
+    expect(service.getDeviceReadings(AWAY)[0].error).toBe(
+      "Docker has not been read yet.",
+    );
+    expect(service.getHosts()[1]).toMatchObject({
+      reachable: false,
+      error: "Docker refused the connection.",
+    });
+  });
+
   it("gives no figures of a machine that has gone away since", async () => {
     docker.answers[AWAY] = dockerWith([]);
     await tick();
-    expect((await service.getHosts())[1].reachable).toBe(true);
+    expect(service.getHosts()[1].reachable).toBe(true);
     docker.answers[AWAY] = refuses;
     pass(40);
     await tick();
-    expect((await service.getHosts())[1]).toMatchObject({
+    expect(service.getHosts()[1]).toMatchObject({
       reachable: false,
       error: "Docker refused the connection.",
       cores: null,
@@ -396,20 +424,6 @@ describe("the machines", () => {
 describe("a request while a Docker is slow", () => {
   const slowList = (rest = dockerWith([listed("notes")])) =>
     except("/containers/json", hangs, rest);
-
-  beforeEach(() => {
-    vi.useFakeTimers({
-      toFake: ["Date", "setTimeout", "clearTimeout"],
-      now: Date.UTC(2026, 11, 23, 21),
-    });
-  });
-
-  /** It is not answered at once, but after two seconds at the latest. */
-  const expectShortWait = async (request: Promise<unknown>) => {
-    expect(await isDone(request)).toBe(false);
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(await isDone(request)).toBe(true);
-  };
 
   it("gets the last list at once, with its age", async () => {
     docker.answers[NAS] = dockerWith([listed("notes")]);
@@ -427,28 +441,35 @@ describe("a request while a Docker is slow", () => {
     });
   });
 
-  it("waits a moment for a device that was never read, and names it", async () => {
-    docker.answers[NAS] = dockerWith([listed("notes")]);
-    docker.answers[AWAY] = slowList();
+  it("is told at once of a device that was never read", async () => {
+    docker.answers[NAS] = slowList();
     const request = service.getAll();
-    await expectShortWait(request);
-    expect((await request).map(({ device }) => device)).toEqual([NAS]);
-    expect(service.getDeviceReadings(AWAY)[0]).toMatchObject({
+    expect(await isDone(request)).toBe(true);
+    expect(await request).toEqual([]);
+    // Asked all the same, for the next one
+    expect(countCalls(`${NAS} /containers/json`)).toBe(1);
+    expect(service.getDeviceReadings(NAS)[0]).toEqual({
+      deviceId: NAS,
+      name: "Synology NAS",
       reachable: false,
       error: "Docker has not been read yet.",
       sampledAt: null,
+      stale: false,
     });
   });
 
-  it("waits a moment after an action, then shows the old list as stale", async () => {
-    docker.answers[NAS] = dockerWith([listed("notes")]);
+  it("gets the machines as last read", async () => {
+    docker.answers[AWAY] = dockerWith([]);
     await tick();
-    docker.answers[NAS] = slowList();
-    service.expireLists(NAS);
-    const request = service.getAll(NAS);
-    await expectShortWait(request);
-    expect(await request).toHaveLength(1);
-    expect(service.getDeviceReadings(NAS)[0].stale).toBe(true);
+    docker.answers[AWAY] = hangs;
+    pass(600);
+    expect(service.getHosts()[1]).toMatchObject({
+      reachable: true,
+      cores: 8,
+      sampledAt: "2026-12-23T21:00:00.000Z",
+    });
+    expect(await isDone(service.getDeviceSpecs())).toBe(true);
+    expect(countCalls(`${AWAY} /info`)).toBe(2);
   });
 
   it("does not take a list from before the action for a new one", async () => {
@@ -459,12 +480,12 @@ describe("a request while a Docker is slow", () => {
       () => before,
       dockerWith([listed("notes")]),
     );
-    const first = service.getAll(NAS);
+    await service.getAll(NAS);
     await settle();
-    service.expireLists(NAS);
+    const renewed = service.renewLists(NAS);
     docker.answers[NAS] = dockerWith([listed("notes", "exited")]);
     answer([listed("notes")]);
-    expect((await first)[0].state).toBe("running");
+    await renewed;
     expect((await byName("notes")).state).toBe("exited");
   });
 
@@ -478,34 +499,23 @@ describe("a request while a Docker is slow", () => {
     );
   });
 
-  it("gets the machines as last read, though one does not answer", async () => {
-    docker.answers[AWAY] = dockerWith([]);
-    await service.getHosts();
-    docker.answers[AWAY] = hangs;
-    pass(600);
-    const request = service.getHosts();
-    expect(await isDone(request)).toBe(true);
-    expect((await request)[1]).toMatchObject({
-      reachable: true,
-      cores: 8,
-      sampledAt: "2026-12-23T21:00:00.000Z",
+  it("waits a moment, and no longer, when it has changed something", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setTimeout", "clearTimeout"],
+      now: Date.UTC(2026, 11, 23, 21),
     });
-    expect(await isDone(service.getDeviceSpecs())).toBe(true);
-  });
-
-  it("waits a moment for a machine that was never read", async () => {
-    const { DEVICES } = hosts.config;
-    const workstation = DEVICES[AWAY];
-    delete DEVICES[AWAY];
-    await service.getHosts();
-    DEVICES[AWAY] = workstation;
-    docker.answers[AWAY] = hangs;
-    const request = service.getHosts();
-    await expectShortWait(request);
-    expect(await request).toMatchObject([
-      { deviceId: NAS, reachable: true },
-      { deviceId: AWAY, reachable: false, error: expect.any(String) },
-    ]);
+    docker.answers[NAS] = dockerWith([listed("notes")]);
+    await tick();
+    docker.answers[NAS] = slowList();
+    const renewed = service.renewLists(NAS);
+    // Another page meanwhile
+    const request = service.getAll(NAS);
+    expect(await isDone(request)).toBe(true);
+    expect(await request).toHaveLength(1);
+    expect(service.getDeviceReadings(NAS)[0].stale).toBe(true);
+    expect(await isDone(renewed)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await isDone(renewed)).toBe(true);
   });
 });
 

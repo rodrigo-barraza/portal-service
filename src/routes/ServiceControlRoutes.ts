@@ -76,27 +76,23 @@ for (const action of CONTAINER_ACTIONS) {
 
 // Every containerized project at once, keyed by project id — the Containers
 // and Projects pages ask for all of them on load.
-router.get("/rollback-status", async (_req: Request, res: Response) => {
-  const containerized = Object.entries(PROJECTS).filter(
-    ([, service]) => service.dockerProject,
-  );
-  const statuses = await Promise.all(
-    containerized.map(([, service]) => rollbackStatusOf(service)),
-  );
+router.get("/rollback-status", (_req: Request, res: Response) => {
   res.json(
     Object.fromEntries(
-      containerized.map(([id], index) => [id, statuses[index]]),
+      Object.entries(PROJECTS)
+        .filter(([, service]) => service.dockerProject)
+        .map(([id, service]) => [id, rollbackStatusOf(service)]),
     ),
   );
 });
 
-router.get("/:id/rollback-status", async (req: Request, res: Response) => {
+router.get("/:id/rollback-status", (req: Request, res: Response) => {
   const id = routeParam(req, "id");
   const service = Object.hasOwn(PROJECTS, id) ? PROJECTS[id] : undefined;
   if (!service) {
     throw new HttpError(`Unknown service: ${id}`, 404);
   }
-  res.json(await rollbackStatusOf(service));
+  res.json(rollbackStatusOf(service));
 });
 
 router.post("/:id/rollback", async (req: Request, res: Response) => {
@@ -120,7 +116,7 @@ router.post("/:id/rollback", async (req: Request, res: Response) => {
     );
     throw error;
   } finally {
-    containerChanged(docker, dockerProject);
+    await containerChanged(docker, dockerProject);
   }
 
   logger.success(`[Rollback] ${service.name}: ${message}`);

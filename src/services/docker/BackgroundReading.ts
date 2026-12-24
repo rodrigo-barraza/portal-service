@@ -1,9 +1,9 @@
 // ─── A Reading Taken in the Background ──────────────────────
 // Docker can take seconds, or not answer at all, so nobody who asks for a
-// figure waits for it: the last answer is served with its age, and a new
-// one is taken beside it. There are two moments with nothing true to show:
-// before the first answer, and after something was changed on purpose. Then
-// a request waits, for a moment and no longer.
+// figure waits for it: the last answer is served with its age, or it is
+// said that there is none yet, and a new one is taken beside it. Only who
+// has just changed something, or misses something, waits for a new answer,
+// for a moment and no longer.
 
 import { withTimeoutFallback } from "@rodrigo-barraza/utilities-library";
 
@@ -32,7 +32,6 @@ export class BackgroundReading<T> {
   private triedChange = -1;
   private readChange = -1;
   private running: { change: number; done: Promise<void> } | null = null;
-  private readonly firstOutcome = Promise.withResolvers<void>();
 
   /** What was read before this moment no longer tells the truth. */
   public expire(): void {
@@ -47,11 +46,6 @@ export class BackgroundReading<T> {
   /** The answer held is from before the last change. */
   public get isOutdated(): boolean {
     return this.readChange < this.change;
-  }
-
-  /** Resolves when the first try has ended, whoever starts it. */
-  public get answeredOnce(): Promise<void> {
-    return this.firstOutcome.promise;
   }
 
   public isDue(refreshAfterMs: number, retryAfterMs: number): boolean {
@@ -87,7 +81,6 @@ export class BackgroundReading<T> {
       this.triedAt = startedAt;
       this.triedChange = change;
       this.running = null;
-      this.firstOutcome.resolve();
     })();
     return { change, done };
   }

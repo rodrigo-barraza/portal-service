@@ -2,16 +2,16 @@
 // /system/df walks every image and volume on the disk: 20–30 s on the NAS,
 // more when it is busy. The walks have a schedule of their own, one at a
 // time, and the last good one is served with the time it was taken. A
-// request never starts one, however old the answer is.
+// request neither starts one nor waits for one.
 
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import { getErrorMessage, minutes } from "@rodrigo-barraza/utilities-library";
 import logger from "../../utils/logger.ts";
 import {
+  DiskNotMeasuredError,
   DockerAwayError,
   describeDockerError,
 } from "../../wrappers/DockerErrors.ts";
-import { waitAtMost } from "./BackgroundReading.ts";
 import type { DockerTarget } from "./ContainerGuard.ts";
 import { dockerTargets, stateOf } from "./DeviceStates.ts";
 import { limitDockerCalls } from "./DockerCallLimit.ts";
@@ -20,8 +20,6 @@ import { DockerSystemHelper } from "./DockerSystemHelper.ts";
 const REFRESH_AFTER_MS = minutes(6 * 60);
 const RETRY_AFTER_MS = minutes(30);
 const WALK_TIMEOUT_MS = minutes(1.5);
-/** Before the first result a request waits for the walk that is planned. */
-const FIRST_WALK_WAIT_MS = minutes(2);
 
 let isWalking = false;
 
@@ -74,21 +72,14 @@ export async function walkDueDisks(): Promise<void> {
   }
 }
 
-/** The last good walk of a device, or the reason there has been none. */
-async function lastWalk(
-  target: DockerTarget,
-): Promise<Record<string, unknown>> {
+/** The last good walk of a device; throws the reason why there is none. */
+function lastWalk(target: DockerTarget): Record<string, unknown> {
   const { disk } = stateOf(target);
-  if (disk.readAt === 0 && disk.error === null) {
-    await waitAtMost(disk.answeredOnce, FIRST_WALK_WAIT_MS);
-  }
-  if (disk.readAt > 0) {
-    return {
-      ...disk.value,
-      collectedAt: new Date(disk.readAt).toISOString(),
-    };
-  }
-  throw disk.error ?? new DockerAwayError("Docker's disk is still being read.");
+  if (disk.readAt === 0) throw disk.error ?? new DiskNotMeasuredError();
+  return {
+    ...disk.value,
+    collectedAt: new Date(disk.readAt).toISOString(),
+  };
 }
 
 function unread(failures: string[]): HttpError {
@@ -98,36 +89,37 @@ function unread(failures: string[]): HttpError {
   );
 }
 
-/** One device's disk use, or a 502 that says why there is none. */
-export async function diskUseOf(
-  deviceId: string,
-): Promise<Record<string, unknown>> {
+/** One device's disk use; throws a 503 before its first walk, a 502 after one that failed. */
+export function diskUseOf(deviceId: string): Record<string, unknown> {
   const [target] = dockerTargets(deviceId);
   if (!target) throw new HttpError(`Unknown Docker device: ${deviceId}`, 404);
   try {
-    return await lastWalk(target);
+    return lastWalk(target);
   } catch (error: unknown) {
+    if (error instanceof DiskNotMeasuredError) throw error;
     throw unread([`${target.device.name}: ${describeDockerError(error)}`]);
   }
 }
 
 /** Every device with a walk to show, and a sentence for each without. */
-export async function allDiskUse(): Promise<{
+export function allDiskUse(): {
   systems: Record<string, unknown>[];
   failures: string[];
-}> {
-  const targets = dockerTargets();
-  const settled = await Promise.allSettled(targets.map(lastWalk));
+} {
   const systems: Record<string, unknown>[] = [];
   const failures: string[] = [];
-  settled.forEach((result, index) => {
-    const { name } = targets[index].device;
-    if (result.status === "fulfilled") {
-      systems.push({ deviceName: name, ...result.value });
-    } else {
-      failures.push(`${name}: ${describeDockerError(result.reason)}`);
+  let pending: DiskNotMeasuredError | null = null;
+  for (const target of dockerTargets()) {
+    const { name } = target.device;
+    try {
+      systems.push({ deviceName: name, ...lastWalk(target) });
+    } catch (error: unknown) {
+      if (error instanceof DiskNotMeasuredError) pending = error;
+      failures.push(`${name}: ${describeDockerError(error)}`);
     }
-  });
-  if (systems.length === 0 && failures.length > 0) throw unread(failures);
+  }
+  if (systems.length === 0 && failures.length > 0) {
+    throw pending ?? unread(failures);
+  }
   return { systems, failures };
 }

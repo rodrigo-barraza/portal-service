@@ -42,6 +42,14 @@ export class DockerAwayError extends Error {
   }
 }
 
+/** The first walk of Docker's disk has not ended yet. */
+export class DiskNotMeasuredError extends DockerAwayError {
+  public constructor() {
+    super("The disk has not been measured yet.");
+    this.name = "DiskNotMeasuredError";
+  }
+}
+
 const SOCKET_ERROR_WORDS: Record<string, string> = {
   ECONNREFUSED: "Docker refused the connection.",
   ECONNRESET: "Docker closed the connection.",

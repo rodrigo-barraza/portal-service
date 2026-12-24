@@ -2,8 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectEntry } from "../../../types.ts";
 
 const hosts = await vi.hoisted(() => import("./FakeDockerHosts.ts"));
-const { NAS, countCalls, docker, dockerWith, hangs, isDone, listed, settle } =
-  hosts;
+const { NAS, countCalls, docker, dockerWith, hangs, listed, settle } = hosts;
 
 vi.mock("../../../config.ts", () => hosts.config);
 vi.mock("../../../wrappers/DockerClient.ts", () => hosts.dockerClientModule);
@@ -31,11 +30,22 @@ const available = {
   previousImage: expect.objectContaining({ tag: "notes:previous", size: 10 }),
 };
 
+const NOT_YET = {
+  available: false,
+  reason: "The previous image has not been read yet",
+};
+const UNREADABLE = {
+  available: false,
+  reason: "The previous image could not be read",
+};
+/** What the timer does, until it is done. */
+const readAll = async () => {
+  availability.refreshRollbacks();
+  await settle();
+};
+
 beforeEach(async () => {
-  vi.useFakeTimers({
-    toFake: ["Date", "setTimeout", "clearTimeout"],
-    now: Date.UTC(2026, 11, 23, 21),
-  });
+  vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 11, 23, 21) });
   vi.resetModules();
   hosts.reset();
   hosts.config.PROJECTS.notes = notes;
@@ -47,51 +57,67 @@ beforeEach(async () => {
 afterEach(() => void vi.useRealTimers());
 
 describe("what can be rolled back", () => {
-  it("is read once for everyone who asks", async () => {
-    const both = await Promise.all([statusOf(), statusOf()]);
-    expect(both).toEqual([available, available]);
-    await expect(statusOf()).resolves.toEqual(available);
+  it("is not waited for, and read once for everyone who asks", async () => {
+    expect([statusOf(), statusOf()]).toEqual([NOT_YET, NOT_YET]);
+    await settle();
+    expect(statusOf()).toEqual(available);
     expect(inspections()).toBe(1);
   });
 
-  it("is answered while Docker is silent: after a moment, then at once", async () => {
-    previous = () => hangs("");
-    const first = statusOf();
-    expect(await isDone(first)).toBe(false);
-    await vi.advanceTimersByTimeAsync(2000);
-    await expect(first).resolves.toEqual({
-      available: false,
-      reason: "The previous image has not been read yet",
-    });
+  it("is kept up in the background, for a request to find", async () => {
+    await readAll();
+    expect(statusOf()).toEqual(available);
+    expect(inspections()).toBe(1);
   });
 
   it("is answered from the last reading while a new one is taken", async () => {
-    await statusOf();
+    await readAll();
     previous = () => hangs("");
     pass(601);
-    const request = statusOf();
-    expect(await isDone(request)).toBe(true);
-    await expect(request).resolves.toEqual(available);
+    expect(statusOf()).toEqual(available);
+    await settle();
     expect(inspections()).toBe(2);
+    expect(statusOf()).toEqual(available);
   });
 
-  it("is read anew after an action", async () => {
-    await statusOf();
-    previous = null;
-    await expect(statusOf()).resolves.toEqual(available);
+  it("is not offered from before an action, however the new reading goes", async () => {
+    await readAll();
+    let fail = () => {};
+    previous = () =>
+      new Promise((_, reject) => (fail = () => reject(new Error("gone"))));
     availability.expireRollback(target(), "notes");
-    await expect(statusOf()).resolves.toEqual({
+    expect(statusOf()).toEqual(NOT_YET);
+    await settle();
+    expect(statusOf()).toEqual(NOT_YET);
+    fail();
+    await settle();
+    expect(statusOf()).toEqual(UNREADABLE);
+
+    previous = null;
+    pass(61);
+    await readAll();
+    expect(statusOf()).toEqual({
       available: false,
       reason: "No previous image found",
     });
   });
 
+  it("is read by the action itself, for the page that follows it", async () => {
+    await readAll();
+    availability.expireRollback(target(), "notes");
+    await availability.refreshRollback(target(), "notes");
+    expect(statusOf()).toEqual(available);
+    expect(inspections()).toBe(2);
+    // No project's container
+    await availability.refreshRollback(target(), "somebody-elses");
+    expect(inspections()).toBe(2);
+  });
+
   it("is read anew once its container runs another image", async () => {
     const { collector } = states.stateOf(target());
     await collector.list(target().device);
-    await statusOf();
-    availability.refreshRollbacks();
-    await settle();
+    await readAll();
+    await readAll();
     expect(inspections()).toBe(1);
 
     docker.answers[NAS] = (path) =>
@@ -99,47 +125,33 @@ describe("what can be rolled back", () => {
         ? [{ ...listed("notes"), ImageID: "sha256:deployed" }]
         : answers(path);
     await collector.list(target().device);
-    availability.refreshRollbacks();
+    expect(statusOf()).toEqual(NOT_YET);
     await settle();
+    expect(statusOf()).toEqual(available);
     expect(inspections()).toBe(2);
-  });
-
-  it("is kept up in the background, for a request to find", async () => {
-    availability.refreshRollbacks();
-    await settle();
-    expect(inspections()).toBe(1);
-    await expect(statusOf()).resolves.toEqual(available);
-    expect(inspections()).toBe(1);
   });
 
   it("does not pass a failed reading off as no image", async () => {
     previous = () => {
       throw new Error("socket hang up");
     };
-    await expect(statusOf()).resolves.toEqual({
-      available: false,
-      reason: "The previous image could not be read",
-    });
+    await readAll();
+    expect(statusOf()).toEqual(UNREADABLE);
     // Asked again after a minute, not by every page
-    await statusOf();
+    await settle();
     expect(inspections()).toBe(1);
     previous = () => ({ Id: "sha-old", Size: 10 });
     pass(61);
-    availability.refreshRollbacks();
-    await settle();
-    await expect(statusOf()).resolves.toEqual(available);
+    await readAll();
+    expect(statusOf()).toEqual(available);
   });
 
-  it("is nothing for a project without a container or a Docker", async () => {
-    await expect(
-      availability.rollbackStatusOf(projectOn(NAS, null)),
-    ).resolves.toEqual({
+  it("is nothing for a project without a container or a Docker", () => {
+    expect(availability.rollbackStatusOf(projectOn(NAS, null))).toEqual({
       available: false,
       reason: "Not a containerized service",
     });
-    await expect(
-      availability.rollbackStatusOf(projectOn("raspi")),
-    ).resolves.toEqual({
+    expect(availability.rollbackStatusOf(projectOn("raspi"))).toEqual({
       available: false,
       reason: "No Docker API configured",
     });
