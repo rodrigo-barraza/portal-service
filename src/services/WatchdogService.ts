@@ -22,15 +22,16 @@
 // only once the webhook took it — a refused one is due again next pass.
 // Everything due goes out in as few posts as fit: one post per target ran
 // into Discord's rate limit (5 per 2s) in a host-wide outage. When most of
-// a device fails together, one message speaks for the device.
+// a device fails together, one message speaks for the device. Each post,
+// of alerts and of the daily report, is written right before it is sent: the
+// one before it takes a while, and the registry and the readings move on.
 //
 // The state is kept in Mongo and saved after each message, so a restart
 // neither repeats alerts nor restarts the clock of an outage. Losing Mongo
 // costs only that memory: alerting goes on from what this process sees.
 //
 // Heartbeats and passes go through one queue: each reads the saved state
-// back first if nobody has yet, and none sees another half done. Both bring
-// the state in line with the registry before anything is sent, but only a
+// back first if nobody has yet, and none sees another half done. Only a
 // pass announces a failure on a device where more is watched: right after a
 // heartbeat, what failed with it may not have reported yet.
 //
@@ -53,8 +54,12 @@ import {
   WATCHDOG_REPORT_SETTLE_MS,
 } from "../config.ts";
 import logger from "../utils/logger.ts";
-import { newDailyProgress, sendDailyReport } from "./watchdog/DailyReport.ts";
-import { formatDuration, packLines } from "./watchdog/WatchdogMessages.ts";
+import { newDailyProgress, nextDailyPost } from "./watchdog/DailyReport.ts";
+import {
+  formatDuration,
+  packLines,
+  type Post,
+} from "./watchdog/WatchdogMessages.ts";
 import {
   planAlerts,
   updateOutages,
@@ -181,7 +186,9 @@ export default class WatchdogService {
         observeUp(state, nowMs);
         state.lastReason = options.reason || null;
       }
-      await WatchdogService._reconcileAndDeliver(nowMs, "heartbeat");
+      await WatchdogService._sendDue(nowMs, () =>
+        WatchdogService._nextAlerts(nowMs, "heartbeat"),
+      );
       await WatchdogService._persist();
     }).catch((error: unknown) => {
       logger.error(`[Watchdog] Heartbeat failed: ${getErrorMessage(error)}`);
@@ -206,19 +213,33 @@ export default class WatchdogService {
   private static async _evaluate(nowMs: number): Promise<void> {
     if (!WatchdogService.deps.isRegistryLoaded()) return;
     await WatchdogService._restore(nowMs);
-    await WatchdogService._reconcileAndDeliver(nowMs, "pass");
-    await WatchdogService._sendDailyReport(nowMs);
+    await WatchdogService._sendDue(nowMs, () =>
+      WatchdogService._nextAlerts(nowMs, "pass"),
+    );
+    await WatchdogService._sendDue(nowMs, () =>
+      WatchdogService._nextOfDay(nowMs),
+    );
     await WatchdogService._persist();
   }
 
-  /** Never one without the other: what was due may be watched no longer. */
-  private static async _reconcileAndDeliver(
+  /**
+   * Send post after post until none is due, and save after each the webhook
+   * took. Every one is written from the state as it is by then: what was due
+   * before the last one went out may be over, or watched no longer.
+   */
+  private static async _sendDue(
     nowMs: number,
-    occasion: PlanOccasion,
+    nextPost: () => Post | null,
   ): Promise<void> {
-    if (!WatchdogService.deps.isRegistryLoaded()) return;
-    WatchdogService._reconcile(nowMs);
-    await WatchdogService._deliverDue(nowMs, occasion);
+    while (WatchdogService.deps.isRegistryLoaded()) {
+      WatchdogService._reconcile(nowMs);
+      const post = nextPost();
+      // The rest is due again next pass; a webhook that refuses one
+      // message is not worth a second try right away.
+      if (!post || !(await WatchdogService._send(post.message))) return;
+      post.taken();
+      await WatchdogService._persist();
+    }
   }
 
   /** Read the saved states back at the start, before the first pass is due. */
@@ -327,40 +348,34 @@ export default class WatchdogService {
     }
   }
 
-  /** Send everything due, and save after each message the webhook took. */
-  private static async _deliverDue(
+  /** As many of the alerts due now as one post holds. */
+  private static _nextAlerts(
     nowMs: number,
     occasion: PlanOccasion,
-  ): Promise<void> {
+  ): Post | null {
+    const { deps } = WatchdogService;
     const current = [...states.values()];
-    updateOutages(current, outages, WatchdogService.deps, nowMs);
-    const alerts = planAlerts(
-      current,
-      outages,
-      WatchdogService.deps,
-      nowMs,
-      occasion,
+    updateOutages(current, outages, deps, nowMs);
+    const [first] = packLines(
+      planAlerts(current, outages, deps, nowMs, occasion),
     );
-    for (const { message, items } of packLines(alerts)) {
-      // The rest is due again next pass; a webhook that refuses one
-      // message is not worth a second try right away.
-      if (!(await WatchdogService._send(message))) return;
-      for (const alert of items) alert.delivered(nowMs);
-      await WatchdogService._persist();
-    }
+    if (!first) return null;
+    return {
+      message: first.message,
+      taken: () => {
+        for (const alert of first.items) alert.delivered(nowMs);
+      },
+    };
   }
 
-  private static async _sendDailyReport(nowMs: number): Promise<void> {
+  private static _nextOfDay(nowMs: number): Post | null {
     // Before the store was read, the last message and the real start of an
     // outage are both unknown.
-    if (restoredAtMs === null) return;
-    await sendDailyReport(
-      daily,
-      [...states.values()],
-      { startedAtMs: restoredAtMs, nowMs },
-      WatchdogService._send,
-      WatchdogService._persist,
-    );
+    if (restoredAtMs === null) return null;
+    return nextDailyPost(daily, [...states.values()], {
+      startedAtMs: restoredAtMs,
+      nowMs,
+    });
   }
 
   /** Whether the webhook took the message. */

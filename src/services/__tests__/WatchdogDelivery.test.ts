@@ -257,6 +257,83 @@ describe("a registry that changes between two passes", () => {
   });
 });
 
+describe("a registry that changes while a post is on its way", () => {
+  const NINE = Date.UTC(2025, 11, 23, 17, 0, 30);
+  const DAY = 86_400_000;
+  const SIZE = 40;
+
+  /** A device's worth of long lines, for more than one post. */
+  const fleet = (downSinceMs?: number) =>
+    Array.from({ length: SIZE }, (_, index) =>
+      target(`service-${index}`, false, {
+        downSinceMs,
+        reason: `It answers with an error (HTTP 502) ${"and more ".repeat(5)}`,
+      }),
+    );
+
+  /** Within the first post the webhook takes, the last is switched off and the one before it recovers. */
+  function changeInFirstPost(pullTargets: ReturnType<typeof fleet>) {
+    const { sendAlert } = WatchdogService.deps;
+    let isChanged = false;
+    WatchdogService.deps.sendAlert = async (message) => {
+      await sendAlert(message);
+      if (isChanged) return;
+      isChanged = true;
+      pullTargets.pop();
+      pullTargets.at(-1)!.healthy = true;
+    };
+  }
+
+  function expectToldOfTheRest(alerts: string[]) {
+    expect(alerts.length).toBeGreaterThan(1);
+    const told = alerts.join("\n").match(/\*\*service-\d+\*\*/g)!;
+    expect(told).toHaveLength(SIZE - 2);
+    expect(new Set(told).size).toBe(SIZE - 2);
+    expect(told).not.toContain(`**service-${SIZE - 1}**`);
+    expect(told).not.toContain(`**service-${SIZE - 2}**`);
+  }
+
+  it("tells in the next post of alerts only what still holds", async () => {
+    const { alerts, pullTargets } = setup({ pullTargets: fleet() });
+    await WatchdogService.evaluate(T0);
+    changeInFirstPost(pullTargets);
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+    expectToldOfTheRest(alerts);
+  });
+
+  it("tells in the next post of the daily report only what still holds", async () => {
+    const { alerts, pullTargets } = setup({
+      pullTargets: fleet(NINE - 9 * DAY),
+    });
+    await WatchdogService.evaluate(NINE - DAY);
+    await WatchdogService.evaluate(NINE - DAY + 2 * MINUTE);
+    alerts.length = 0;
+    changeInFirstPost(pullTargets);
+    await WatchdogService.evaluate(NINE);
+    // The one that recovered says so with the next pass, not in the report
+    expectToldOfTheRest(alerts);
+    expect(alerts.every((post) => post.startsWith("**Still down**"))).toBe(
+      true,
+    );
+  });
+
+  it("writes the daily report from what holds once the alerts are out", async () => {
+    const { alerts, pullTargets } = setup({
+      pullTargets: [
+        target("qbittorrent", false, { downSinceMs: NINE - 9 * DAY }),
+        target("notes-service", false, { downSinceMs: NINE - 9 * DAY }),
+      ],
+    });
+    await WatchdogService.evaluate(NINE - 2 * MINUTE);
+    changeInFirstPost(pullTargets);
+    await WatchdogService.evaluate(NINE);
+    expect(alerts).toEqual([
+      expect.stringContaining("is DOWN"),
+      "🟢 **qbittorrent** recovered after 9d",
+    ]);
+  });
+});
+
 describe("one thing after the other", () => {
   it("does not start a heartbeat while a pass is still sending", async () => {
     const pushTargets = [{ id: "lupos-bot", name: "Lupos Bot", device: null }];

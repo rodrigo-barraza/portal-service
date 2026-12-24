@@ -12,12 +12,19 @@ import type { DeviceOutage, WatchdogState } from "./WatchdogState.ts";
 // Discord rejects message content over 2000 characters.
 const DISCORD_MESSAGE_LIMIT = 2000;
 const NAMES_LISTED = 12;
+const STILL_DOWN_HEADING = "**Still down** after more than a day:";
 
 const DAILY_TIME_ZONE = "America/Vancouver";
 const DAILY_HOUR = 9;
 // How late the daily message may still go out, for a service that was down
 // at nine or a webhook that refused; later in the day it waits for tomorrow.
 const DAILY_LATEST_HOUR = 12;
+
+/** A message that is due, and what to note once the webhook took it. */
+export interface Post {
+  message: string;
+  taken: () => void;
+}
 
 /** Join lines into as few messages as fit, keeping which line went where. */
 export function packLines<Item extends { line: string }>(
@@ -108,17 +115,15 @@ export function dailyMessageDue(
     : null;
 }
 
-/** A line of the daily message, and the target it tells of; its heading tells of none. */
-export interface StillDownLine {
-  line: string;
-  id: string | null;
-}
-
-/** The "Still down" lines: all that has been down for over a day, longest first; empty when nothing has. */
-export function stillDownLines(
+/**
+ * As much of what has been down for over a day as one post holds, longest
+ * first, and the ids of whom it tells; null when nothing has. Each post has
+ * the heading: the next one may be written much later.
+ */
+export function stillDownPost(
   states: WatchdogState[],
   nowMs: number,
-): StillDownLine[] {
+): { message: string; ids: string[] } | null {
   const lasting = states
     .flatMap((state) =>
       state.status === "down" && state.unhealthySinceMs !== null
@@ -126,14 +131,19 @@ export function stillDownLines(
         : [],
     )
     .filter(({ downForMs }) => downForMs > MILLISECONDS_PER_DAY)
-    .sort((first, second) => second.downForMs - first.downForMs);
-  if (lasting.length === 0) return [];
-
-  return [
-    { line: "**Still down** after more than a day:", id: null },
-    ...lasting.map(({ state, downForMs }) => ({
+    .sort((first, second) => second.downForMs - first.downForMs)
+    .map(({ state, downForMs }) => ({
       line: `• **${state.name}** for ${formatDuration(downForMs)} — ${state.lastReason ?? "health check failing"}`,
       id: state.id,
-    })),
-  ];
+    }));
+  const [first] = packLines(
+    lasting,
+    DISCORD_MESSAGE_LIMIT - STILL_DOWN_HEADING.length - 1,
+  );
+  return first
+    ? {
+        message: `${STILL_DOWN_HEADING}\n${first.message}`,
+        ids: first.items.map(({ id }) => id),
+      }
+    : null;
 }

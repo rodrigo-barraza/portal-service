@@ -1,14 +1,14 @@
 // ─── Daily Report ───────────────────────────────────────────
 // Once a day: what has been down for over a day, or nothing when nothing
-// has. A long list takes several messages; which targets were told of is
+// has. A long list takes several posts; which targets were told of is
 // remembered, so a refusal in the middle repeats none of them, and what is
-// left is looked at again before it is told.
+// left is looked at again before each post.
 
 import { MILLISECONDS_PER_MINUTE } from "@rodrigo-barraza/utilities-library";
 import {
   dailyMessageDue,
-  packLines,
-  stillDownLines,
+  stillDownPost,
+  type Post,
 } from "./WatchdogMessages.ts";
 import { FIRST_LOOK_MS, type WatchdogState } from "./WatchdogState.ts";
 
@@ -42,30 +42,32 @@ function isEverythingSeen(
   );
 }
 
-/** Send what the day still owes; `send` says whether a message was taken, `save` keeps the progress. */
-export async function sendDailyReport(
+/**
+ * The next post the day still owes, or null: the rest has to wait, or there
+ * is none, which settles the day.
+ */
+export function nextDailyPost(
   progress: DailyProgress,
   states: WatchdogState[],
   { startedAtMs, nowMs }: { startedAtMs: number; nowMs: number },
-  send: (message: string) => Promise<boolean>,
-  save: () => Promise<void>,
-): Promise<void> {
+): Post | null {
   const day = dailyMessageDue(nowMs, progress.lastDay);
-  if (!day) return;
-
-  if (!isEverythingSeen(states, startedAtMs, nowMs)) return;
+  if (!day || !isEverythingSeen(states, startedAtMs, nowMs)) return null;
 
   const toldIds = progress.report?.day === day ? progress.report.toldIds : [];
-  const lines = stillDownLines(
+  const next = stillDownPost(
     states.filter((state) => state.isObserved && !toldIds.includes(state.id)),
     nowMs,
   );
-  for (const { message, items } of packLines(lines)) {
-    if (!(await send(message))) return;
-    toldIds.push(...items.flatMap(({ id }) => id ?? []));
-    progress.report = { day, toldIds };
-    await save();
+  if (!next) {
+    progress.lastDay = day;
+    progress.report = null;
+    return null;
   }
-  progress.lastDay = day;
-  progress.report = null;
+  return {
+    message: next.message,
+    taken: () => {
+      progress.report = { day, toldIds: [...toldIds, ...next.ids] };
+    },
+  };
 }

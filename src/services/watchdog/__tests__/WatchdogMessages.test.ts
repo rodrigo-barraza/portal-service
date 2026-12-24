@@ -3,7 +3,7 @@ import {
   dailyMessageDue,
   formatDuration,
   packLines,
-  stillDownLines,
+  stillDownPost,
 } from "../WatchdogMessages.ts";
 import { newState, observeDown, observeUp } from "../WatchdogState.ts";
 
@@ -73,14 +73,14 @@ describe("dailyMessageDue", () => {
   });
 });
 
-describe("stillDownLines", () => {
+describe("stillDownPost", () => {
   const now = Date.UTC(2026, 11, 23, 17);
 
   it("lists only what has been down for over a day, longest first", () => {
     const recovered = downState("recovered", now - 9 * DAY);
     observeUp(recovered, now);
     expect(
-      stillDownLines(
+      stillDownPost(
         [
           downState("two-days", now - 2 * DAY),
           downState("an-hour", now - HOUR),
@@ -88,15 +88,26 @@ describe("stillDownLines", () => {
           recovered,
         ],
         now,
-      ).map(({ line }) => line),
-    ).toEqual([
-      "**Still down** after more than a day:",
-      "• **six-weeks** for 42d — It refuses connections",
-      "• **two-days** for 2d — It refuses connections",
-    ]);
+      ),
+    ).toEqual({
+      message: [
+        "**Still down** after more than a day:",
+        "• **six-weeks** for 42d — It refuses connections",
+        "• **two-days** for 2d — It refuses connections",
+      ].join("\n"),
+      ids: ["six-weeks", "two-days"],
+    });
   });
 
-  it("is empty when nothing is", () => {
-    expect(stillDownLines([downState("an-hour", now - HOUR)], now)).toEqual([]);
+  it("tells of at least one, however long its line is, within the limit", () => {
+    const wordy = downState("wordy", now - 2 * DAY);
+    wordy.lastReason = "x".repeat(3000);
+    const post = stillDownPost([wordy, downState("b", now - 2 * DAY)], now);
+    expect(post?.ids).toEqual(["wordy"]);
+    expect(post?.message).toHaveLength(2000);
+  });
+
+  it("is null when nothing is", () => {
+    expect(stillDownPost([downState("an-hour", now - HOUR)], now)).toBeNull();
   });
 });
