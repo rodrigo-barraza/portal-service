@@ -127,6 +127,21 @@ it("gets to every repository over the hours and then reads only what was pushed"
   expect(callsEndingIn("/package.json")).toBe(before + 1);
 });
 
+it("reads a repository once for all the projects that share it", async () => {
+  const names = publish(5, { "package.json": packageJson });
+  register(names, { "shared-client": "repo-1", "shared-service": "repo-1" });
+  const analysis = await CodeAnalysisService.analyze();
+  expect(callsEndingIn("/repo-1/contents/package.json")).toBe(1);
+  // Four repositories fit the hour, however many projects are in them
+  expect(new Set(github.calls).size).toBe(github.calls.length);
+  expect(callsEndingIn("/package.json")).toBe(4);
+  expect(analysis).toMatchObject({ measured: 6, total: 7 });
+  for (const id of ["repo-1", "shared-client", "shared-service"])
+    expect(analysis.dependencies[id].imports).toEqual([
+      { target: "repo-0", package: "@owner/repo-0" },
+    ]);
+});
+
 it("never puts a failure over what it knows", async () => {
   register(publish(2, { "package.json": packageJson }));
   const good = await CodeAnalysisService.analyze();

@@ -5,8 +5,10 @@
 //
 // One call per owner lists every public repository with its size and when
 // it was last pushed to. Languages cost one call each, spent only where
-// that push date moved. The last good answer of both is kept in Mongo and
-// served until a newer one replaces it; a failure replaces nothing.
+// that push date moved. An owner may have more repositories than the list
+// goes; the registered ones it leaves out are asked for by name, a few at a
+// time. The last good answer of all is kept in Mongo and served until a
+// newer one replaces it; a failure replaces nothing.
 
 import {
   getErrorMessage,
@@ -20,16 +22,19 @@ import logger from "../utils/logger.ts";
 import { PushAttempts } from "../utils/PushAttempts.ts";
 import {
   GitHubClient,
+  type GitHubRepository,
   type OwnerRepositories,
 } from "../wrappers/GitHubClient.ts";
 import { RecordStore } from "../wrappers/RecordStore.ts";
 import { EcosystemResolver } from "./code-analysis/EcosystemResolver.ts";
 
-// Per page of the list, so a long one costs no more calls an hour than a
-// short one.
+// Per call that the list took, so a long one costs no more calls an hour
+// than a short one.
 const LISTING_TTL_MS = 10 * MILLISECONDS_PER_MINUTE;
 // A list that failed is asked for again sooner, but not by every request.
 const LISTING_RETRY_MS = 2 * MILLISECONDS_PER_MINUTE;
+/** Repositories asked for by name after a list that was cut off. */
+const LOOKUPS_PER_LISTING = 5;
 const LANGUAGE_CONCURRENCY = 4;
 // A slow GitHub holds a request no longer than this: what is known serves.
 const ANSWER_WITHIN_MS = 5_000;
@@ -37,6 +42,11 @@ const ANSWER_WITHIN_MS = 5_000;
 export interface RepoSize {
   sizeKB: number;
   sizeBytes: number;
+}
+
+export interface DatedRepoSize extends RepoSize {
+  /** When code was last pushed; null for an empty repository. */
+  pushedAt: string | null;
 }
 
 export interface LanguageBreakdown {
@@ -80,7 +90,7 @@ export interface RepositoryRecord {
   _id: string;
   sizeKB: number;
   pushedAt: string | null;
-  /** When GitHub last listed it. */
+  /** When GitHub last listed it, or answered for it by name. */
   listedAt: string;
   languages: LanguageBreakdown | null;
   /** The push the languages were counted at. */
@@ -103,6 +113,8 @@ const store = new RecordStore<RepositoryRecord>(
 const { records } = store;
 /** Owner → when its list is due again. */
 const listingDueAtMs = new Map<string, number>();
+/** "owner/repo" → when it was last asked for by name, public or not. */
+const lookedUpAtMs = new Map<string, number>();
 const languageAttempts = new PushAttempts();
 
 let listingInflight: Promise<void> | null = null;
@@ -128,19 +140,15 @@ export function toRepoSize(sizeKB: number): RepoSize {
 
 // ── Listing ────────────────────────────────────────────────
 
-/** Take a list over: sizes and push dates in, and repositories no longer public out. */
-async function applyListing(
-  owner: string,
-  { repositories, isComplete }: OwnerRepositories,
+/** What is known of a repository, with what GitHub said of it just now. */
+async function keepRepositories(
+  repositories: Array<[string, GitHubRepository]>,
+  removed: string[],
 ): Promise<void> {
-  const registered = registeredSlugs();
   const listedAt = new Date().toISOString();
-  const changed: RepositoryRecord[] = [];
-  for (const repository of repositories) {
-    const slug = repository.full_name.toLowerCase();
-    if (!registered.has(slug)) continue;
+  const changed = repositories.map(([slug, repository]): RepositoryRecord => {
     const known = records.get(slug);
-    changed.push({
+    return {
       _id: slug,
       languages: known?.languages ?? null,
       languagesPushedAt: known?.languagesPushedAt ?? null,
@@ -148,17 +156,69 @@ async function applyListing(
       sizeKB: repository.size,
       pushedAt: repository.pushed_at,
       listedAt,
-    });
-  }
-
-  // What a list that was cut off leaves out may well be there still
-  const listed = new Set(changed.map((record) => record._id));
-  const removed = isComplete
-    ? [...records.keys()].filter(
-        (slug) => slug.startsWith(`${owner}/`) && !listed.has(slug),
-      )
-    : [];
+    };
+  });
   await store.save(changed, removed);
+}
+
+/**
+ * Ask by name for registered repositories that a cut-off list left out,
+ * those that waited longest first. Returns how many calls it took.
+ */
+async function lookUp(leftOut: string[]): Promise<number> {
+  const askedAtMs = (slug: string) =>
+    Math.max(
+      lookedUpAtMs.get(slug) ?? 0,
+      Date.parse(records.get(slug)?.listedAt ?? "") || 0,
+    );
+  const next = leftOut
+    .toSorted((first, second) => askedAtMs(first) - askedAtMs(second))
+    .slice(0, LOOKUPS_PER_LISTING);
+
+  let calls = 0;
+  for (const slug of next) {
+    if (GitHubClient.allowance("listing") === 0) break;
+    const answer = await GitHubClient.fetchRepository(slug);
+    calls++;
+    // Refused for how much was asked, not for this repository: it goes first again
+    if (!answer && GitHubClient.allowance("listing") === 0) break;
+    lookedUpAtMs.set(slug, Date.now());
+    if (answer?.repository)
+      await keepRepositories([[slug, answer.repository]], []);
+    else if (answer) await keepRepositories([], [slug]);
+  }
+  return calls;
+}
+
+/**
+ * Take a list over: sizes and push dates in, and repositories no longer
+ * public out. Returns how many calls went to what it left out.
+ */
+async function applyListing(
+  owner: string,
+  { repositories, isComplete }: OwnerRepositories,
+): Promise<number> {
+  const listed = new Map(
+    repositories.map((repository) => [
+      repository.full_name.toLowerCase(),
+      repository,
+    ]),
+  );
+  const registered = registeredSlugs();
+  const isOwners = (slug: string) => slug.startsWith(`${owner}/`);
+  await keepRepositories(
+    [...listed].filter(([slug]) => registered.has(slug)),
+    // What a list that was cut off leaves out may well be there still
+    [...records.keys()].filter(
+      (slug) =>
+        isOwners(slug) &&
+        (!registered.has(slug) || (isComplete && !listed.has(slug))),
+    ),
+  );
+  if (isComplete) return 0;
+  return lookUp(
+    [...registered].filter((slug) => isOwners(slug) && !listed.has(slug)),
+  );
 }
 
 async function refreshListings(): Promise<void> {
@@ -172,12 +232,14 @@ async function refreshListings(): Promise<void> {
   for (const owner of owners) {
     if (Date.now() < (listingDueAtMs.get(owner) ?? 0)) continue;
     const listing = await GitHubClient.fetchOwnerRepositories(owner);
+    const lookups = listing ? await applyListing(owner, listing) : 0;
     listingDueAtMs.set(
       owner,
       Date.now() +
-        (listing ? LISTING_TTL_MS * listing.pages : LISTING_RETRY_MS),
+        (listing
+          ? LISTING_TTL_MS * (listing.pages + lookups)
+          : LISTING_RETRY_MS),
     );
-    if (listing) await applyListing(owner, listing);
   }
 }
 
@@ -279,11 +341,11 @@ export default class RepositoryInsightsService {
   }
 
   public static async getAllRepoSizes(): Promise<
-    { sizes: Record<string, RepoSize> } & Measured
+    { sizes: Record<string, DatedRepoSize> } & Measured
   > {
     await ensureListings();
-    const { byProject, ...measured } = collectByProject((record) =>
-      toRepoSize(record.sizeKB),
+    const { byProject, ...measured } = collectByProject(
+      ({ sizeKB, pushedAt }) => ({ ...toRepoSize(sizeKB), pushedAt }),
     );
     return { sizes: byProject, ...measured };
   }
@@ -310,6 +372,7 @@ export default class RepositoryInsightsService {
   public static _resetForTests(): void {
     store._resetForTests();
     listingDueAtMs.clear();
+    lookedUpAtMs.clear();
     languageAttempts.clear();
     listingInflight = null;
     languagesInflight = null;

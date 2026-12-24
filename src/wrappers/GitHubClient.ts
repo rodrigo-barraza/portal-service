@@ -19,9 +19,10 @@ const gitHubApiClient = createGitHubClient({
 // Until GitHub's first answer says what is really left
 const HOURLY_CALLS = GITHUB_PAT ? 5_000 : 60;
 
-/** One entry of an owner's repository list. */
+/** A repository, as an owner's list has it and as it is answered by itself. */
 export interface GitHubRepository {
   full_name: string;
+  private?: boolean;
   /** Kilobytes. */
   size: number;
   /** When code was last pushed; null for an empty repository. */
@@ -227,6 +228,26 @@ export class GitHubClient {
       `[GitHubClient] ${owner} has more repositories than the ${repositories.length} listed`,
     );
     return { repositories, pages: this.MAXIMUM_PAGES, isComplete: false };
+  }
+
+  /**
+   * One repository by its name, null inside when it isn't public. Null itself
+   * when GitHub didn't say. A token would be shown private ones as well,
+   * which an owner's list leaves out.
+   */
+  public static async fetchRepository(
+    repoSlug: string,
+  ): Promise<{ repository: GitHubRepository | null } | null> {
+    const response = await this.request(`/repos/${repoSlug}`, "listing");
+    if (response?.status === 404) return { repository: null };
+    if (!response?.ok) return null;
+    try {
+      const repository = (await response.json()) as GitHubRepository;
+      return { repository: repository.private ? null : repository };
+    } catch (error: unknown) {
+      this.noteFailure(repoSlug, error);
+      return null;
+    }
   }
 
   public static async fetchRepoLanguages(

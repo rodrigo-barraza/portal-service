@@ -10,6 +10,7 @@ import {
   HOUR,
   passTime,
   publish,
+  publishAThousand,
   push,
   register,
   resetGitHub,
@@ -55,7 +56,13 @@ describe("sizes", () => {
     expect(answered).toMatchObject({
       measured: 3,
       total: 4,
-      sizes: { "repo-0": { sizeKB: 10, sizeBytes: 10_240 } },
+      sizes: {
+        "repo-0": {
+          sizeKB: 10,
+          sizeBytes: 10_240,
+          pushedAt: "2026-12-01T00:00:00Z",
+        },
+      },
     });
     expect(answered.sizes["private-repo"]).toBeUndefined();
     expect(Date.parse(answered.fetchedAt!)).not.toBeNaN();
@@ -63,6 +70,14 @@ describe("sizes", () => {
     await RepositoryInsightsService.getAllRepoSizes();
     await RepositoryInsightsService.getListed();
     expect(github.calls).toHaveLength(1);
+  });
+
+  it("says when each was last pushed to, and null for one that never was", async () => {
+    register(publish(2));
+    push("repo-1", null);
+    const { sizes } = await RepositoryInsightsService.getAllRepoSizes();
+    expect(sizes["repo-0"].pushedAt).toBe("2026-12-01T00:00:00Z");
+    expect(sizes["repo-1"].pushedAt).toBeNull();
   });
 
   it("follows the pages, and asks for a long list less often", async () => {
@@ -78,26 +93,69 @@ describe("sizes", () => {
     expect(github.calls).toHaveLength(4);
   });
 
-  it("forgets nothing over a list that was cut off", async () => {
+  it("measures a registered repository that no list ever had", async () => {
+    publishAThousand();
+    publish(1);
+    register(["repo-0", "private-repo"]);
+    const { sizes, measured } =
+      await RepositoryInsightsService.getAllRepoSizes();
+    expect(sizes).toEqual({
+      "repo-0": {
+        sizeKB: 10,
+        sizeBytes: 10_240,
+        pushedAt: "2026-12-01T00:00:00Z",
+      },
+    });
+    expect(measured).toBe(1);
+    expect(github.calls.slice(10)).toEqual([
+      "/repos/owner/repo-0",
+      "/repos/owner/private-repo",
+    ]);
+  });
+
+  it("gets to all that a cut-off list leaves out, a few at a time and the longest unasked first", async () => {
+    publishAThousand();
+    register(["private-a", "private-b", ...publish(10)]);
+    const lookups: string[][] = [];
+    const counts: number[] = [];
+    for (let refresh = 0; refresh < 4; refresh++) {
+      if (refresh === 3) github.repositories.get("repo-1")!.size = 20;
+      const before = github.calls.length;
+      const { measured, sizes } =
+        await RepositoryInsightsService.getAllRepoSizes();
+      counts.push(measured);
+      lookups.push(github.calls.slice(before + 10));
+      if (refresh === 3) expect(sizes["repo-1"].sizeKB).toBe(20);
+      // Nothing more is asked before the next list is due
+      await RepositoryInsightsService.getAllRepoSizes();
+      expect(github.calls).toHaveLength(before + 15);
+      passTime(3 * HOUR);
+    }
+    expect(counts).toEqual([3, 8, 10, 10]);
+    expect(lookups.every((paths) => paths.length === 5)).toBe(true);
+    expect(new Set(lookups.slice(0, 3).flat()).size).toBe(12);
+    // Every call was one that GitHub answered
+    expect(github.used).toBeLessThanOrEqual(15);
+  });
+
+  it("forgets nothing over a list that was cut off, but what is no longer public", async () => {
     register(publish(2));
     await RepositoryInsightsService.getAllRepoSizes();
 
-    // More than ten pages of newer ones push repo-1 off the end
-    const { "repo-0": first, "repo-1": last } = Object.fromEntries(
-      github.repositories,
-    );
+    // More than ten pages of newer ones push both off the end
+    const last = github.repositories.get("repo-1")!;
     github.repositories.clear();
-    github.repositories.set("repo-0", { ...first, size: 20 });
-    for (let index = 0; index < 1_000; index++)
-      github.repositories.set(`other-${index}`, first);
+    publishAThousand();
     github.repositories.set("repo-1", last);
+    github.unreachable = (path) => path.startsWith("/repos/");
     passTime(HOUR);
+    const kept = await RepositoryInsightsService.getAllRepoSizes();
+    expect(Object.keys(kept.sizes)).toEqual(["repo-0", "repo-1"]);
+
+    github.unreachable = () => false;
+    passTime(3 * HOUR);
     const { sizes } = await RepositoryInsightsService.getAllRepoSizes();
-    expect(github.calls).toHaveLength(11);
-    expect(sizes).toEqual({
-      "repo-0": { sizeKB: 20, sizeBytes: 20_480 },
-      "repo-1": { sizeKB: 10, sizeBytes: 10_240 },
-    });
+    expect(Object.keys(sizes)).toEqual(["repo-1"]);
   });
 
   it("asks each owner once, however the registry spells it", async () => {

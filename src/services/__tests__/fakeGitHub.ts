@@ -13,7 +13,7 @@ const PAGE_SIZE = 100;
 
 interface FakeRepository {
   size: number;
-  pushed_at: string;
+  pushed_at: string | null;
   files: Record<string, string>;
 }
 
@@ -64,6 +64,10 @@ export const github = {
   unreachable: (_path: string): boolean => false,
 };
 
+function described(name: string, { size, pushed_at }: FakeRepository) {
+  return { full_name: `owner/${name}`, size, pushed_at };
+}
+
 function find(path: string): Response {
   const url = new URL(path, "https://api.github.com");
   if (url.pathname === "/users/owner/repos") {
@@ -71,15 +75,12 @@ function find(path: string): Response {
     return Response.json(
       [...github.repositories]
         .slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
-        .map(([name, { size, pushed_at }]) => ({
-          full_name: `owner/${name}`,
-          size,
-          pushed_at,
-        })),
+        .map(([name, repository]) => described(name, repository)),
     );
   }
   const [, , , name, kind, ...rest] = url.pathname.split("/");
   const repository = github.repositories.get(name);
+  if (repository && !kind) return Response.json(described(name, repository));
   if (repository && kind === "languages")
     return Response.json({ TypeScript: 900, CSS: 100 });
   const text = repository?.files[rest.join("/")];
@@ -139,15 +140,35 @@ export function publish(count: number, files = {}): string[] {
   return names;
 }
 
-export function push(name: string, pushedAt = "2026-12-20T00:00:00Z"): void {
+export function push(
+  name: string,
+  pushedAt: string | null = "2026-12-20T00:00:00Z",
+): void {
   github.repositories.get(name)!.pushed_at = pushedAt;
 }
 
-export function register(names: string[]): void {
+/** Fill the owner's list to its last page, so that what comes later isn't in it. */
+export function publishAThousand(): void {
+  for (let index = 0; index < 1_000; index++)
+    github.repositories.set(`other-${index}`, {
+      size: 1,
+      pushed_at: "2026-12-01T00:00:00Z",
+      files: {},
+    });
+}
+
+/** One project per repository; `sharing` has the projects that live in another one's. */
+export function register(
+  names: string[],
+  sharing: Record<string, string> = {},
+): void {
+  const repositories = Object.entries(sharing).concat(
+    names.map((name) => [name.toLowerCase(), name]),
+  );
   initializeRegistry({
-    projects: names.map((name) => ({
-      id: name.toLowerCase(),
-      label: name,
+    projects: repositories.map(([id, name]) => ({
+      id,
+      label: id,
       repo: `https://github.com/owner/${name}`,
     })),
     infrastructure: [],

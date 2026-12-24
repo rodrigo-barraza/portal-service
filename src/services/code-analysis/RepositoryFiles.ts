@@ -115,7 +115,8 @@ export async function readRepositories(
     await store.save([], gone);
   }
 
-  const due = slugs
+  // Projects may share a repository; one reading serves them all
+  const due = [...new Set(slugs)]
     .filter((slug) => isDue(slug, listed.get(slug)))
     .sort(
       (first, second) =>
