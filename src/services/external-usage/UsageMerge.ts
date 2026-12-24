@@ -1,8 +1,8 @@
 // ─── Usage Merge ────────────────────────────────────────────
 // Google's calls are recorded twice: by Cloud Monitoring, which counts
 // every consumer of a project, and by prism-service and tools-service,
-// which count their own. This decides which of the two is shown — always
-// one, never both. Pure.
+// which count their own. This decides, API by API, which of the two is
+// shown — always one, never both. Pure.
 
 import type { CloudUsageSummaryResponse } from "../GoogleCloudUsageService.ts";
 import { GEMINI_SERVICE, servicesBehindHost } from "./GoogleApiCatalog.ts";
@@ -23,26 +23,14 @@ function cloudNamesOf(localIdentifier: string): string[] {
 }
 
 /**
- * Whether our own records stand in for Cloud Monitoring. Our services call
- * Google with API keys, so what counts is whether the projects holding
- * those keys answered this time; without any answer nothing did.
- */
-function needsOwnRecords(cloud: CloudAnswer | null): boolean {
-  return (
-    !cloud ||
-    cloud.projects.some((project) => project.holdsApiKeys && !project.ok)
-  );
-}
-
-/**
- * Whether a Google API is counted from our own records: a key-holding
- * project went unread, and no project that was read reports the API.
+ * Whether a Google API is counted from our own records: no project that
+ * answered this time reports it. That holds for a project that couldn't be
+ * read and for calls made with a key of a project we don't watch.
  */
 export function isCountedLocally(
   localIdentifier: string,
   cloud: CloudAnswer | null,
 ): boolean {
-  if (!needsOwnRecords(cloud)) return false;
   const reported = new Set(
     cloud?.services.map((service) => service.serviceIdentifier),
   );
@@ -93,10 +81,10 @@ export function googleCoverage(
       { source, project: null, ok: false, reason: `${failure}${instead}` },
     ];
   }
-  return cloud.projects.map(({ projectId, ok, reason, holdsApiKeys }) => ({
+  return cloud.projects.map(({ projectId, ok, reason }) => ({
     source,
     project: projectId,
     ok,
-    reason: ok ? null : `${reason}${holdsApiKeys ? instead : ""}`,
+    reason: ok ? null : `${reason}${instead}`,
   }));
 }

@@ -153,6 +153,14 @@ describe("cloudFailureWords", () => {
         Object.assign(new Error("7 PERMISSION_DENIED: secret"), { code: 7 }),
       ),
     ).toMatch(/Monitoring Viewer role/);
+    expect(
+      cloudFailureWords(
+        Object.assign(
+          new Error("7 PERMISSION_DENIED: requires billing to be enabled"),
+          { code: 7 },
+        ),
+      ),
+    ).toMatch(/^Billing is off/);
     expect(cloudFailureWords(new Error("credentials at /secret/path"))).toBe(
       "Cloud Monitoring's figures can't be read",
     );

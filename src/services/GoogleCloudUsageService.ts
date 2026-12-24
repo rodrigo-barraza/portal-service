@@ -33,8 +33,6 @@ export interface CloudProjectAnswer {
   ok: boolean;
   /** Plain words for why it didn't answer. */
   reason: string | null;
-  /** Whether our API keys live here, so our own Google calls are counted here. */
-  holdsApiKeys: boolean;
 }
 
 export interface CloudUsageSummaryResponse {
@@ -79,6 +77,10 @@ const GRPC_FAILURES: Record<number, string> = {
 /** Why a query failed, in words fit for the page; the error itself stays in the log. */
 export function cloudFailureWords(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
+  // The same refusal as a missing role, which granting one doesn't mend
+  if (code === 7 && /billing/i.test(getErrorMessage(error))) {
+    return "Billing is off for this project, and Cloud Monitoring answers only where it's on";
+  }
   return (
     (typeof code === "number" ? GRPC_FAILURES[code] : undefined) ??
     "Cloud Monitoring's figures can't be read"
@@ -152,21 +154,19 @@ type MonitoringTimeSeries = protos.google.monitoring.v3.ITimeSeries[];
 
 export default class GoogleCloudUsageService {
   private static monitoringClient: MetricServiceClient | null = null;
-  private static cachedProjects: Array<
-    Pick<CloudProjectAnswer, "projectId" | "holdsApiKeys">
-  > | null = null;
+  private static cachedProjectIds: string[] | null = null;
 
   private static getClient(): {
     client: MetricServiceClient;
-    projects: Array<Pick<CloudProjectAnswer, "projectId" | "holdsApiKeys">>;
+    projectIds: string[];
   } {
     if (
       GoogleCloudUsageService.monitoringClient &&
-      GoogleCloudUsageService.cachedProjects
+      GoogleCloudUsageService.cachedProjectIds
     ) {
       return {
         client: GoogleCloudUsageService.monitoringClient,
-        projects: GoogleCloudUsageService.cachedProjects,
+        projectIds: GoogleCloudUsageService.cachedProjectIds,
       };
     }
 
@@ -196,20 +196,14 @@ export default class GoogleCloudUsageService {
           : [credentials.project_id],
       ),
     ];
-    const projects = projectIds.map((projectId) => ({
-      projectId,
-      // Watched on its own, the service account's project holds the keys too
-      holdsApiKeys:
-        projectIds.length === 1 || projectId !== credentials.project_id,
-    }));
-    GoogleCloudUsageService.cachedProjects = projects;
+    GoogleCloudUsageService.cachedProjectIds = projectIds;
     logger.success(
       `[CloudUsage] Monitoring client initialized — querying projects: ${projectIds.join(", ")}`,
     );
 
     return {
       client: GoogleCloudUsageService.monitoringClient,
-      projects,
+      projectIds,
     };
   }
 
@@ -217,7 +211,7 @@ export default class GoogleCloudUsageService {
   static async close(): Promise<void> {
     const client = GoogleCloudUsageService.monitoringClient;
     GoogleCloudUsageService.monitoringClient = null;
-    GoogleCloudUsageService.cachedProjects = null;
+    GoogleCloudUsageService.cachedProjectIds = null;
     await client?.close();
   }
 
@@ -237,11 +231,11 @@ export default class GoogleCloudUsageService {
     timeSeries: MonitoringTimeSeries;
     projects: CloudProjectAnswer[];
   }> {
-    const { client, projects } = GoogleCloudUsageService.getClient();
+    const { client, projectIds } = GoogleCloudUsageService.getClient();
     const interval = periodToInterval(period);
 
     const results = await Promise.allSettled(
-      projects.map(({ projectId }) =>
+      projectIds.map((projectId) =>
         client.listTimeSeries({
           name: client.projectPath(projectId),
           filter,
@@ -252,23 +246,20 @@ export default class GoogleCloudUsageService {
     );
 
     const timeSeries: MonitoringTimeSeries = [];
-    const answers = results.map((result, index): CloudProjectAnswer => {
-      const project = projects[index];
+    const projects = results.map((result, index): CloudProjectAnswer => {
+      const projectId = projectIds[index];
       if (result.status === "fulfilled") {
         timeSeries.push(...result.value[0]);
-        return { ...project, ok: true, reason: null };
+        return { projectId, ok: true, reason: null };
       }
+      const reason = cloudFailureWords(result.reason);
       logger.warn(
-        `[CloudUsage] Project ${project.projectId} unreachable (grant roles/monitoring.viewer to the service account?): ${getErrorMessage(result.reason)}`,
+        `[CloudUsage] Project ${projectId} unread — ${reason}: ${getErrorMessage(result.reason)}`,
       );
-      return {
-        ...project,
-        ok: false,
-        reason: cloudFailureWords(result.reason),
-      };
+      return { projectId, ok: false, reason };
     });
 
-    return { timeSeries, projects: answers };
+    return { timeSeries, projects };
   }
 
   static async getSummary(period = "30d"): Promise<CloudUsageSummaryResponse> {
