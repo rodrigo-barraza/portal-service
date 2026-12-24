@@ -1,14 +1,22 @@
 // ─── Docker Engine API Client ───────────────────────────────
 // Minimal HTTP client over the Engine API — unix socket (local NAS) or
-// tcp:// (remote hosts). Every request carries a timeout; a response
+// tcp:// (remote hosts). Every request carries a deadline; a response
 // that dies mid-body rejects instead of leaving the promise pending.
 
 import http from "node:http";
 import type { DeviceEntry } from "../types.ts";
+import { DockerStatusError, DockerTimeoutError } from "./DockerErrors.ts";
 
 export interface DockerResponse {
   statusCode: number;
   body: string;
+}
+
+export interface DockerCallOptions {
+  /** Milliseconds for the whole call, from connecting to the last byte. */
+  timeout?: number;
+  /** Ends the call when nobody waits for its answer any more. */
+  signal?: AbortSignal;
 }
 
 interface DockerTransport {
@@ -57,7 +65,7 @@ export class DockerClient {
     deviceEntry: DeviceEntry,
     httpMethod: string,
     requestPath: string,
-    options: { timeout?: number; body?: unknown } = {},
+    options: DockerCallOptions & { body?: unknown } = {},
   ): Promise<DockerResponse> {
     const timeoutMilliseconds = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
     const requestBody =
@@ -73,6 +81,7 @@ export class DockerClient {
         {
           ...DockerClient.parseTransport(deviceEntry.dockerApi, requestPath),
           method: httpMethod,
+          signal: options.signal,
           headers: {
             Accept: "application/json",
             ...(requestBody !== null
@@ -99,11 +108,13 @@ export class DockerClient {
         },
       );
 
-      clientRequest.setTimeout(timeoutMilliseconds, () => {
-        clientRequest.destroy(
-          new Error(`Docker API timeout after ${timeoutMilliseconds}ms`),
-        );
-      });
+      // Node's own request timeout starts at the connection, and a machine
+      // that takes none would never start it.
+      const deadline = setTimeout(() => {
+        reject(new DockerTimeoutError(timeoutMilliseconds));
+        clientRequest.destroy();
+      }, timeoutMilliseconds);
+      clientRequest.on("close", () => clearTimeout(deadline));
       clientRequest.on("error", reject);
       if (requestBody !== null) clientRequest.write(requestBody);
       clientRequest.end();
@@ -114,20 +125,16 @@ export class DockerClient {
   public static async dockerGet(
     deviceEntry: DeviceEntry,
     requestPath: string,
-    timeoutMilliseconds: number = DEFAULT_GET_TIMEOUT_MS,
+    options: DockerCallOptions = {},
   ): Promise<string> {
     const response = await DockerClient.dockerRequest(
       deviceEntry,
       "GET",
       requestPath,
-      {
-        timeout: timeoutMilliseconds,
-      },
+      { timeout: DEFAULT_GET_TIMEOUT_MS, ...options },
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw new Error(
-        `Docker API GET returned status ${response.statusCode}: ${response.body.substring(0, 200)}`,
-      );
+      throw new DockerStatusError(response.statusCode, response.body);
     }
     return response.body;
   }
@@ -136,14 +143,10 @@ export class DockerClient {
   public static async dockerGetJson<T>(
     deviceEntry: DeviceEntry,
     requestPath: string,
-    timeoutMilliseconds?: number,
+    options?: DockerCallOptions,
   ): Promise<T> {
     return JSON.parse(
-      await DockerClient.dockerGet(
-        deviceEntry,
-        requestPath,
-        timeoutMilliseconds,
-      ),
+      await DockerClient.dockerGet(deviceEntry, requestPath, options),
     ) as T;
   }
 
@@ -179,15 +182,12 @@ export class DockerClient {
           const errorChunks: Buffer[] = [];
           clientResponse.on("data", (chunk: Buffer) => errorChunks.push(chunk));
           clientResponse.on("end", () => {
-            let message = `Docker API error: ${clientResponse.statusCode}`;
-            try {
-              message =
-                JSON.parse(Buffer.concat(errorChunks).toString("utf8"))
-                  .message || message;
-            } catch {
-              // Non-JSON error body — keep the status-code message
-            }
-            onError(new Error(message));
+            onError(
+              new DockerStatusError(
+                clientResponse.statusCode ?? 0,
+                Buffer.concat(errorChunks).toString("utf8"),
+              ),
+            );
             onEnd();
           });
           return;

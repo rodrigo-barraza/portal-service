@@ -33,15 +33,16 @@ src/
 | `GET` | `/services` | Health of all services + infrastructure (`?refresh=true` re-probes), with dependency edges and watchdog state |
 | `POST` | `/services/check` | Re-probe everything (same body as `?refresh=true`) |
 | `POST` | `/services/reload` | Re-fetch the vault registry |
-| `POST` | `/services/:id/restart` · `stop` · `start` | Lifecycle action on a registry project's container |
-| `GET` / `POST` | `/services/:id/rollback-status` · `/services/:id/rollback` | Swap `:latest` ↔ `:previous` and recreate the container |
+| `POST` | `/services/:id/restart` · `stop` · `start` | Lifecycle action on a registry project's container (refusals below) |
+| `GET` / `POST` | `/services/:id/rollback-status` · `/services/:id/rollback` | Whether there is a `:previous` image (kept from a background reading) · swap `:latest` ↔ `:previous` and recreate the container; the original goes only once the replacement stays up and, where it has a health check, passes it, else it is put back. Can take minutes |
 | `GET` | `/services/sizes` · `/services/languages` · `/services/analysis` | GitHub repo size, Linguist languages, detected import/API edges |
-| `POST` | `/containers/:name/restart` · `stop` · `start` `?device=` | Lifecycle action on any container by name |
+| `POST` | `/containers/:name/restart` · `stop` · `start` `?device=` | Lifecycle action on a container by name (refusals below) |
 | `GET` | `/containers/previews/:domain` | Cached screenshot of a registered client domain |
 | `GET` | `/devices` | Hosts with their services, infrastructure and live hardware specs |
-| `GET` | `/stats/containers` · `/stats/containers/history` · `/stats/containers/metrics` | Live Docker stats, 5 s ring buffer, persisted 30 s samples (7-day TTL) |
-| `GET` | `/stats/system` · `/stats/storage` | Docker disk usage · MinIO bucket totals |
-| `POST` | `/stats/invalidate` | Drop the Docker stats caches |
+| `GET` | `/stats/containers` · `/stats/containers/history` · `/stats/containers/metrics` | Every container with its state and figures, and how fresh each Docker host's reading is (`devices`) · the latest samples in memory · persisted 30 s samples (7-day TTL). Memory is as `docker stats` counts it: without the file cache that is not in active use. The machines' own figures are in `/stats/host` |
+| `GET` | `/stats/host` | The machine this service runs on: processor, load, memory, swap and volume. Any other Docker host: core count and total memory only, as Docker tells them; the used part, load, swap and volume are `null` |
+| `GET` | `/stats/system` · `/stats/storage` | Docker disk usage, walked in the background soon after the start and every 6 h (`collectedAt`) · MinIO bucket totals |
+| `POST` | `/stats/invalidate` | Read the container lists anew |
 | `GET` | `/logs` · `/logs/:container` | Loggable containers · SSE log stream (`?tail&follow=1&level&search&since&device`) |
 | `GET` | `/integrations` | Configured third-party keys (configured flag + 8-hex SHA-256 fingerprint only) |
 | `GET` / `DELETE` | `/object-store/…` | Buckets (+ SSE stream), objects, stat, download (Range), search, delete |
@@ -49,6 +50,18 @@ src/
 | `GET` | `/session-analytics/{projects,report,live,sessions,heatmap}`, `/session-analytics/sessions/:id[/replay]` | Proxy to sessions-service `/stats/*` (adds the stats secret) |
 | `GET` | `/external-apis` · `/external-apis/timeseries` | Third-party API usage (Cloud Monitoring + prism + tools-service) |
 | `POST` / `GET` | `/watchdog/heartbeat/:token/:projectId[/fail]` · `/watchdog` | Healthchecks.io-compatible push heartbeat · watchdog state |
+
+A stop, restart or rollback of the portal's own container answers `409`, since
+nothing would be left to finish it. So does any action on a container that
+another action is still working on.
+
+No `GET` of these figures waits for Docker. Each answers from the last reading
+and says how old it is; a device that was never read is named with "Docker has
+not been read yet.", and one whose containers were changed since is `stale`. An
+action waits up to 1.5 s for the new readings before it answers, as does
+`/stats/invalidate`, so the next `GET` shows its result. Before the first walk
+of the disk `/stats/system` answers `503` with a `Retry-After`. Only `/logs`
+waits as long, for a device that was never read, since its list cannot name one.
 
 ## Access
 

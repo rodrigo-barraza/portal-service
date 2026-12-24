@@ -4,7 +4,6 @@
 
 import { Router, type Request, type Response } from "express";
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
-import ServiceRegistryService from "../services/ServiceRegistryService.ts";
 import ScreenshotService from "../services/ScreenshotService.ts";
 import {
   CONTAINER_ACTIONS,
@@ -13,6 +12,7 @@ import {
   runContainerAction,
 } from "../services/docker/ContainerActions.ts";
 import { queryParam, routeParam } from "../utils/http.ts";
+import { containerChanged } from "./helpers/ContainerChange.ts";
 
 const router = Router();
 
@@ -63,12 +63,11 @@ for (const action of CONTAINER_ACTIONS) {
     }
 
     const message = await runContainerAction(
-      target.device,
+      target,
       name,
       action,
       `${target.id}/${name}`,
-    );
-    ServiceRegistryService.scheduleRecheck();
+    ).finally(() => containerChanged(target, name));
     res.json({ success: true, container: name, device: target.id, message });
   });
 }

@@ -41,17 +41,30 @@ export interface ContainerStats {
   mounts: ContainerMount[];
   labels: Record<string, string>;
   device: string;
+  /**
+   * Whether the figures below were read. False for a stopped container
+   * (`statsError: null`) and for one whose stats call failed (`statsError`
+   * says why): its figures are zeroed, not measured.
+   */
+  statsAvailable: boolean;
+  statsError: string | null;
   cpu: { percent: number; cores: number };
   cpuThrottling: {
     periods: number;
     throttledPeriods: number;
     throttledTimeNs: number;
   };
-  memory: { used: number; limit: number; percent: number };
+  /**
+   * `used` as `docker stats` counts it: without the file cache that is not
+   * in active use. `limited`: the limit is the container's own, below the
+   * host's RAM.
+   */
+  memory: { used: number; limit: number; percent: number; limited: boolean };
   memoryDetail: {
     rss: number;
     cache: number;
-    swap: number;
+    /** null where Docker does not report it. */
+    swap: number | null;
     maxUsage: number;
     activeAnon: number;
     inactiveAnon: number;
@@ -67,10 +80,81 @@ export interface ContainerStats {
     txDropped: number;
     rxErrors: number;
     txErrors: number;
+    /** Bytes per second since the previous sample; null without one. */
+    rxRate: number | null;
+    txRate: number | null;
     interfaces: Record<string, NetworkInterfaceStats>;
   };
   blockIO: { read: number; write: number };
   pids: number;
+  /** From `docker inspect`; null when it could not be read. */
+  lifecycle: ContainerLifecycle | null;
+  /** This service's own container: stop, restart and rollback are refused. */
+  protected: boolean;
+}
+
+export interface ContainerLifecycle {
+  startedAt: string | null;
+  finishedAt: string | null;
+  /** null while it runs, and for one that never ran. */
+  exitCode: number | null;
+  oomKilled: boolean;
+  restartCount: number;
+  restartPolicy: string;
+  health: "healthy" | "unhealthy" | "starting" | null;
+}
+
+/** How the last look at one Docker host went. */
+export interface DeviceReading {
+  deviceId: string;
+  name: string;
+  reachable: boolean;
+  error: string | null;
+  /** When Docker was last read with success. */
+  sampledAt: string | null;
+  /** The containers are from an earlier look, not from a current one. */
+  stale: boolean;
+}
+
+export interface CapacityReading {
+  total: number;
+  used: number;
+  available: number;
+  percent: number;
+}
+
+export interface SwapReading {
+  total: number;
+  used: number;
+  free: number;
+  percent: number;
+}
+
+/** What a machine says of itself; null = no reading. */
+export interface HostFigures {
+  cores: number | null;
+  /** Busy share of ALL cores since the previous sample, 0-100. */
+  cpuPercent: number | null;
+  load: [number, number, number] | null;
+  uptimeSeconds: number | null;
+  /** Docker's /info (scope "docker") knows the total alone. */
+  memory:
+    | CapacityReading
+    | { total: number; used: null; available: null; percent: null }
+    | null;
+  /** null also where the machine has no swap. */
+  swap: SwapReading | null;
+  volume: CapacityReading | null;
+  sampledAt: string | null;
+}
+
+export interface HostReading extends HostFigures {
+  deviceId: string;
+  name: string;
+  /** "host": read from the machine itself; "docker": from Docker's /info. */
+  scope: "host" | "docker";
+  reachable: boolean;
+  error: string | null;
 }
 
 export interface ContainerSnapshot {
@@ -312,10 +396,14 @@ export interface IntegrationCategory {
 
 // ── Container Metrics ──────────────────────────────────────────
 
+/** One time bucket: averages with their peaks; counters are the last ones read. */
 export interface MetricsPoint {
+  /** When the bucket's last sample was taken. */
   t: Date;
   cpu: number;
+  cpuMax: number;
   mem: number;
+  memMax: number;
   memLimit: number;
   netRx: number;
   netTx: number;
@@ -333,5 +421,7 @@ export interface MetricsHistoryResult {
   >;
   range: string;
   since?: string;
+  /** Width of one point's time bucket. */
+  bucketMs: number;
   samples: number;
 }
