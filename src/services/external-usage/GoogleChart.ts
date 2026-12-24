@@ -58,22 +58,39 @@ async function sharedTimeSeries(
   };
 }
 
+/**
+ * `cardSource` is what the card on the page was counted from. The choice may
+ * have turned since the page was opened; without it, today's is taken.
+ */
 export async function getGoogleTimeSeries(
   serviceIdentifier: string,
   period: string,
+  cardSource?: ApiUsageSummary["source"],
 ): Promise<CloudUsageTimeSeriesResponse> {
+  if (cardSource === "local")
+    return ExternalProviderUsageService.getTimeSeries(
+      serviceIdentifier,
+      period,
+    );
   const [cloud, { googleServices }] = await Promise.all([
     GoogleCloudUsageService.getSummary(period).catch(() => null),
     ExternalProviderUsageService.getSummary(period),
   ]);
-  const isFromCloud = isShownFromCloud(
-    serviceIdentifier,
-    cloud,
-    googleServices,
-  );
+  const isFromCloud =
+    cardSource === "cloud"
+      ? Boolean(
+          cloud?.services.some(
+            (row) => row.serviceIdentifier === serviceIdentifier,
+          ),
+        )
+      : isShownFromCloud(serviceIdentifier, cloud, googleServices);
   // A card of our own counts what has its very name; another name of the
   // same API is on a card of its own.
-  if (!isFromCloud && hasOwnCard(serviceIdentifier, googleServices))
+  if (
+    !isFromCloud &&
+    cardSource !== "cloud" &&
+    hasOwnCard(serviceIdentifier, googleServices)
+  )
     return ExternalProviderUsageService.getTimeSeries(
       serviceIdentifier,
       period,

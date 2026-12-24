@@ -52,7 +52,7 @@ src/
 | `GET` | `/google-analytics/…` | GA4 reports per registry property |
 | `GET` | `/session-analytics/{projects,report,live,sessions,heatmap}`, `/session-analytics/sessions/:id[/replay]` | Proxy to sessions-service `/stats/*` (adds the stats secret) |
 | `GET` | `/external-apis` | Third-party API usage by API (Cloud Monitoring + prism + tools-service), with each source's `coverage` |
-| `GET` | `/external-apis/timeseries` | One API's daily calls (`?service=&period=`), with the `source` they were counted from (`cloud`, `local` or `local-shared`) and a `reason` where that isn't its card's |
+| `GET` | `/external-apis/timeseries` | One API's daily calls (`?service=&period=&source=`; `source` is the card's, `cloud` or `local`, so that the chart stays its card's when the choice has turned since), with the `source` they were counted from (`cloud`, `local` or `local-shared`) and a `reason` where that isn't its card's |
 | `POST` / `GET` | `/watchdog/heartbeat/:token/:projectId[/fail]` · `/watchdog` | Healthchecks.io-compatible push heartbeat · watchdog state |
 
 A stop, restart or rollback of the portal's own container answers `409`, since

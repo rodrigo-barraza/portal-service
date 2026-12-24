@@ -117,6 +117,8 @@ router.get("/", async (req: Request, res: Response) => {
 // Query params:
 //   ?service=places.googleapis.com  (required — service identifier)
 //   ?period=30d                     (default: 30d)
+//   ?source=cloud|local             (the card's, for a chart that stays its
+//                                    card's; default: what the summary says now)
 
 router.get("/timeseries", async (req: Request, res: Response) => {
   const serviceIdentifier = queryParam(req, "service");
@@ -137,10 +139,19 @@ router.get("/timeseries", async (req: Request, res: Response) => {
     );
   }
 
+  const cardSource = queryParam(req, "source");
+  if (
+    cardSource !== undefined &&
+    cardSource !== "cloud" &&
+    cardSource !== "local"
+  ) {
+    throw new HttpError("Invalid source: it is cloud or local", 400);
+  }
+
   try {
     res.json(
       isGoogleApiHost(serviceIdentifier)
-        ? await getGoogleTimeSeries(serviceIdentifier, period)
+        ? await getGoogleTimeSeries(serviceIdentifier, period, cardSource)
         : await ExternalProviderUsageService.getTimeSeries(
             serviceIdentifier,
             period,

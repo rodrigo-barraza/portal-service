@@ -109,29 +109,43 @@ async function chart(service: string) {
   };
 }
 
-/** Per card of the dashboard, its count and what its chart adds up to. */
-async function cardAndChartCounts() {
+type Read = (path: string) => Promise<Response>;
+
+async function withRoutes<T>(use: (read: Read) => Promise<T>): Promise<T> {
   const { default: router } =
     await import("../../../routes/ExternalApisRoutes.ts");
   const server = createServer(express().use("/external-apis", router));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
-  const read = async (path: string) =>
-    (await fetch(`http://127.0.0.1:${port}/external-apis${path}`)).json();
   try {
-    const { services } = (await read("")) as { services: ApiUsageSummary[] };
-    const counts = services.map(async (card) => {
-      const { series } = (await read(
-        `/timeseries?service=${card.serviceIdentifier}`,
-      )) as CloudUsageTimeSeriesResponse;
-      const drawn = series.reduce((sum, day) => sum + day.requests, 0);
-      return [card.serviceIdentifier, [card.totalRequests, drawn]];
-    });
-    return Object.fromEntries(await Promise.all(counts));
+    return await use((path) =>
+      fetch(`http://127.0.0.1:${port}/external-apis${path}`),
+    );
   } finally {
     server.close();
   }
 }
+
+/** What a chart adds up to, and its reason. */
+async function drawn(read: Read, query: string) {
+  const { series, reason } = (await (
+    await read(`/timeseries?service=${query}`)
+  ).json()) as CloudUsageTimeSeriesResponse;
+  return [series.reduce((sum, day) => sum + day.requests, 0), reason];
+}
+
+/** Per card of the dashboard, its count and what its chart adds up to. */
+const cardAndChartCounts = () =>
+  withRoutes(async (read) => {
+    const { services } = (await (await read("")).json()) as {
+      services: ApiUsageSummary[];
+    };
+    const counts = services.map(async (card) => {
+      const [requests] = await drawn(read, card.serviceIdentifier);
+      return [card.serviceIdentifier, [card.totalRequests, requests]];
+    });
+    return Object.fromEntries(await Promise.all(counts));
+  });
 
 beforeEach(() => {
   // Each answer is kept for minutes, so each test starts with new modules
@@ -269,5 +283,41 @@ describe("getGoogleTimeSeries", () => {
     state.cloud = {};
     state.own = {};
     expect(await chart(GEMINI)).toEqual({ ...standIn, requests: [5] });
+  });
+
+  it("stays the chart of the card on the page when the choice has turned", async () => {
+    const GEMINI = "generativelanguage.googleapis.com";
+    const NO_ANSWER = expect.stringContaining("Cloud Monitoring gave no");
+    const charts = () =>
+      withRoutes(async (read) => ({
+        cloud: await drawn(read, `${GEMINI}&source=cloud`),
+        local: await drawn(read, `${GEMINI}&source=local`),
+        unsaid: await drawn(read, GEMINI),
+      }));
+    state.own = { [GEMINI]: 2 };
+    expect(await charts()).toEqual({
+      cloud: [900, undefined],
+      local: [2, undefined],
+      unsaid: [900, undefined],
+    });
+
+    // Google refuses from here on
+    vi.resetModules();
+    state.cloud = {};
+    expect(await charts()).toEqual({
+      cloud: [7, NO_ANSWER],
+      local: [2, undefined],
+      unsaid: [2, undefined],
+    });
+
+    // It counts fewer than we do, and its card still shows its count
+    vi.resetModules();
+    state.cloud = { own: { [GEMINI]: 6 } };
+    expect((await charts()).cloud).toEqual([6, undefined]);
+
+    const { status } = await withRoutes((read) =>
+      read(`/timeseries?service=${GEMINI}&source=elsewhere`),
+    );
+    expect(status).toBe(400);
   });
 });
