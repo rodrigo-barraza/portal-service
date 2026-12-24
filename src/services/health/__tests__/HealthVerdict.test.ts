@@ -41,6 +41,7 @@ function container(
     device: "synology",
     state: "running",
     status: "Up 2 days (healthy)",
+    created: 0,
     ports: [{ ip: "0.0.0.0", privatePort: 80, publicPort, type: "tcp" }],
     lifecycle: null,
     protected: false,

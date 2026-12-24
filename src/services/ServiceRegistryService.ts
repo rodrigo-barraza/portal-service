@@ -25,8 +25,8 @@ import {
   healthFields,
   isSameContainer,
   recordProbe,
-  type ProbeFields,
   type ProbeRecord,
+  type ProbeResult,
 } from "./health/ProbeRecord.ts";
 
 const probes = new Map<string, ProbeRecord>();
@@ -158,7 +158,7 @@ export default class ServiceRegistryService {
         probed.map(async ([id, service]) => ({
           subject: serviceSubject(id, service),
           target: healthTarget(service),
-          fields: await ServiceRegistryService._checkService(service),
+          result: await ServiceRegistryService._checkService(service),
         })),
       ),
     );
@@ -167,9 +167,9 @@ export default class ServiceRegistryService {
     // cached state behind.
     const previous = new Map(probes);
     probes.clear();
-    const beside = currentSurroundings();
-    for (const { subject, target, fields } of checked) {
-      const record = recordProbe(subject, target, fields, beside);
+    const round = { before: surroundings, beside: currentSurroundings() };
+    for (const { subject, target, result } of checked) {
+      const record = recordProbe(subject, target, result, round);
       probes.set(
         subject.id,
         ServiceRegistryService._confirmed(
@@ -194,16 +194,17 @@ export default class ServiceRegistryService {
 
   private static async _checkService(
     service: ProjectEntry,
-  ): Promise<ProbeFields> {
+  ): Promise<ProbeResult> {
     let result = await ServiceRegistryService._attemptHealthCheck(service);
     for (
       let retry = 1;
-      !result.healthy && retry <= ServiceRegistryService.HEALTH_CHECK_RETRIES;
+      !result.fields.healthy &&
+      retry <= ServiceRegistryService.HEALTH_CHECK_RETRIES;
       retry++
     ) {
       await sleep(ServiceRegistryService.HEALTH_CHECK_RETRY_DELAY_MS);
       result = await ServiceRegistryService._attemptHealthCheck(service);
-      if (result.healthy) {
+      if (result.fields.healthy) {
         logger.info(
           `[ServiceRegistry] ${service.name} recovered on retry ${retry}`,
         );
@@ -258,14 +259,14 @@ export default class ServiceRegistryService {
 
   public static _attemptHealthCheck(
     service: ProjectEntry,
-  ): Promise<ProbeFields> {
+  ): Promise<ProbeResult> {
     const healthUrl = DeviceResolver.toLocalHealthUrl(
       healthTarget(service),
       service.device,
     );
 
     return runProbe(async () => {
-      const start = Date.now();
+      const sentAtMs = Date.now();
       try {
         // One deadline for headers AND body — a server that sends headers
         // then stalls the body can't hang the round (and with it every
@@ -274,7 +275,7 @@ export default class ServiceRegistryService {
           signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
           headers: { Accept: "application/json" },
         });
-        const responseTimeMs = Date.now() - start;
+        const responseTimeMs = Date.now() - sentAtMs;
 
         let metadata: Record<string, unknown> | null = null;
         try {
@@ -284,18 +285,21 @@ export default class ServiceRegistryService {
         }
 
         return {
-          healthy: response.ok,
-          responseTimeMs: response.ok ? responseTimeMs : null,
-          metadata,
-          error: response.ok ? null : `HTTP ${response.status}`,
-          checkedAt: new Date().toISOString(),
+          sentAtMs,
+          fields: {
+            healthy: response.ok,
+            responseTimeMs: response.ok ? responseTimeMs : null,
+            metadata,
+            error: response.ok ? null : `HTTP ${response.status}`,
+            checkedAt: new Date().toISOString(),
+          },
         };
       } catch (error: unknown) {
         const errorDetail = describeProbeError(error);
         logger.warn(
           `[ServiceRegistry] ${service.name} unreachable: ${errorDetail}`,
         );
-        return failedProbe(errorDetail);
+        return { sentAtMs, fields: failedProbe(errorDetail) };
       }
     });
   }

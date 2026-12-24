@@ -26,8 +26,8 @@ import {
   failedProbe,
   healthFields,
   recordProbe,
-  type ProbeFields,
   type ProbeRecord,
+  type ProbeResult,
 } from "./health/ProbeRecord.ts";
 
 // Whole-probe deadline: Mongo's takes a connection and three commands,
@@ -35,8 +35,8 @@ import {
 const PROBE_TIMEOUT_MS = HEALTH_CHECK_TIMEOUT_MS * 2;
 
 const probes = new Map<string, ProbeRecord>();
-/** Entries whose last probe was given up on but hasn't ended yet. */
-const unended = new Set<string>();
+/** Entries whose last probe was given up on but hasn't ended yet, and when it was sent. */
+const unended = new Map<string, number>();
 let roundInflight: Promise<InfraStatus[]> | null = null;
 let lastRoundEndedAtMs = 0;
 
@@ -106,36 +106,42 @@ export default class InfrastructureRegistryService {
         probed.map(async ([id, infra]) => ({
           subject: infrastructureSubject(id, infra),
           target: infrastructureTarget(infra),
-          fields: await InfrastructureRegistryService._checkInfra(id, infra),
+          result: await InfrastructureRegistryService._checkInfra(id, infra),
         })),
       ),
     );
 
     probes.clear();
-    const beside = currentSurroundings();
-    for (const { subject, target, fields } of checked)
-      probes.set(subject.id, recordProbe(subject, target, fields, beside));
+    const round = { before: surroundings, beside: currentSurroundings() };
+    for (const { subject, target, result } of checked)
+      probes.set(subject.id, recordProbe(subject, target, result, round));
     return InfrastructureRegistryService.list();
   }
 
   public static async _checkInfra(
     id: string,
     infra: InfrastructureEntry,
-  ): Promise<ProbeFields> {
+  ): Promise<ProbeResult> {
     // One that hangs would otherwise be joined by another every round
-    if (unended.has(id)) return failedProbe("Timeout");
+    const hangsSinceMs = unended.get(id);
+    if (hangsSinceMs !== undefined)
+      return { sentAtMs: hangsSinceMs, fields: failedProbe("Timeout") };
+    let sentAtMs = Date.now();
     try {
       return await runProbeWithin(PROBE_TIMEOUT_MS, async (signal) => {
-        unended.add(id);
-        const start = Date.now();
+        sentAtMs = Date.now();
+        unended.set(id, sentAtMs);
         try {
           const metadata = await probeOf(infra).ask(infra, signal);
           return {
-            healthy: true,
-            responseTimeMs: Date.now() - start,
-            metadata,
-            error: null,
-            checkedAt: new Date().toISOString(),
+            sentAtMs,
+            fields: {
+              healthy: true,
+              responseTimeMs: Date.now() - sentAtMs,
+              metadata,
+              error: null,
+              checkedAt: new Date().toISOString(),
+            },
           };
         } finally {
           unended.delete(id);
@@ -144,7 +150,7 @@ export default class InfrastructureRegistryService {
     } catch (error: unknown) {
       const message = describeProbeError(error);
       logger.warn(`[InfraRegistry] ${infra.name} unreachable: ${message}`);
-      return failedProbe(message);
+      return { sentAtMs, fields: failedProbe(message) };
     }
   }
 

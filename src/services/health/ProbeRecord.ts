@@ -4,9 +4,12 @@
 // when it is taken: the entry whose container comes to run at the address
 // later has yet to be asked.
 
+import { MILLISECONDS_PER_SECOND } from "@rodrigo-barraza/utilities-library";
 import type { HealthVerdict, ServiceStatus } from "../../types.ts";
 import {
+  findOwnContainer,
   judgeHealth,
+  RUNNING,
   type HealthJudgement,
   type HealthSubject,
   type HealthSurroundings,
@@ -25,15 +28,57 @@ export interface ProbeRecord {
   origin: ResponseOrigin;
 }
 
-/** The record of a probe that has just ended, by the containers read beside it. */
+/** What a probe brought, and when its request was sent. */
+export interface ProbeResult {
+  sentAtMs: number;
+  fields: ProbeFields;
+}
+
+/** The containers known when a round began, and those read beside it. */
+export interface RoundSurroundings {
+  before: HealthSurroundings;
+  beside: HealthSurroundings;
+}
+
+/** Whether the request was sent before what is at the address now was there. */
+function wasSentBefore(
+  subject: HealthSubject,
+  { sentAtMs, fields }: ProbeResult,
+  { before, beside }: RoundSurroundings,
+): boolean {
+  const own = findOwnContainer(subject, beside);
+  // Another's container had the address, and has gone since
+  if (!own) return judgeHealth(subject, fields, before).origin.by === "other";
+  if (own.state !== RUNNING) return false;
+  const { lifecycle, created } = own;
+  const startedAtMs = lifecycle?.startedAt
+    ? Date.parse(lifecycle.startedAt)
+    : created * MILLISECONDS_PER_SECOND;
+  // One that keeps restarting fails by itself, whichever start was asked
+  const isAnotherStart =
+    !fields.healthy && findOwnContainer(subject, before)?.id === own.id;
+  return sentAtMs < startedAtMs && !isAnotherStart;
+}
+
+/**
+ * The record of a round's probe. It is made when the last probe has ended,
+ * which can be long after this one was sent.
+ */
 export function recordProbe(
   subject: HealthSubject,
   target: string,
-  fields: ProbeFields,
-  surroundings: HealthSurroundings,
+  result: ProbeResult,
+  round: RoundSurroundings,
 ): ProbeRecord {
-  const { origin } = judgeHealth(subject, fields, surroundings);
-  return { target, fields, origin };
+  const { fields } = result;
+  const { origin } = judgeHealth(subject, fields, round.beside);
+  const isNobodys =
+    origin.by === "own" && wasSentBefore(subject, result, round);
+  return {
+    target,
+    fields,
+    origin: isNobodys ? { ...origin, by: "nobody" } : origin,
+  };
 }
 
 /** Whether nothing says that the entry's container is another one by now. */

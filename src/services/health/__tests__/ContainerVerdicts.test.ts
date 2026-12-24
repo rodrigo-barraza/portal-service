@@ -48,9 +48,19 @@ async function register(urls: Record<string, string>) {
   });
 }
 
-/** Have the containers of now known, as an open page does between two rounds. */
-async function takeContainersOver(containers: ReturnType<typeof listed>[]) {
-  docker.answers[NAS] = dockerWith(containers);
+/**
+ * Have the containers of now known, as an open page does between two rounds.
+ * With `inspect`, that is what Docker says of each beyond the list.
+ */
+async function takeContainersOver(
+  containers: ReturnType<typeof listed>[],
+  inspect?: (path: string) => unknown,
+) {
+  const answers = dockerWith(containers);
+  docker.answers[NAS] = (path) =>
+    inspect && /^\/containers\/\w+\/json/.test(path) && !path.includes("all=")
+      ? inspect(path)
+      : answers(path);
   pass(MINUTE / 2);
   await directory.refreshContainers();
   await settle();
@@ -232,8 +242,7 @@ describe("whose answer is passed on", () => {
 
     // The port is its own now, and it doesn't answer yet
     answers(502, { version: "1.0.0" });
-    docker.answers[NAS] = dockerWith([publishing("notes-service")]);
-    pass(MINUTE);
+    await takeContainersOver([publishing("notes-service")]);
     expect((await rounds.checkAll())[0]).toMatchObject({
       status: "down",
       metadata: { version: "1.0.0" },
@@ -308,5 +317,87 @@ describe("whose answer is passed on", () => {
     expect((await rounds.checkAll())[0].status).toBe("down");
     await takeContainersOver([publishing("notes-service")]);
     expect(rounds.list()[0].status).toBe("down");
+  });
+
+  describe("in a round that another probe holds up", () => {
+    /** The project's answer is in when `change` happens, and the round goes on. */
+    async function roundWith(change: () => Promise<void>) {
+      const answer = fetchMock.getMockImplementation()!;
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.includes(":5613")) await held;
+        return answer(url);
+      });
+      const round = rounds.checkAll();
+      await settle();
+      await change();
+      release();
+      const [notes] = await round;
+      fetchMock.mockImplementation(answer);
+      return notes;
+    }
+    const notChecked = {
+      status: "unknown",
+      statusReason: "Not checked yet",
+      healthy: false,
+      responseTimeMs: null,
+      metadata: null,
+    };
+    const next = { ...publishing("notes-service"), Id: "2".repeat(64) };
+    const startedNow = () => ({
+      State: { Running: true, StartedAt: new Date().toISOString() },
+    });
+
+    beforeEach(() =>
+      register({
+        "notes-service": ADDRESS,
+        "slow-service": "http://10.9.9.2:5613",
+      }),
+    );
+
+    it("gives a container nothing that was asked before it started", async () => {
+      docker.answers[NAS] = dockerWith([publishing("notes-service")]);
+      const replaced = await roundWith(() =>
+        takeContainersOver([next], startedNow),
+      );
+      expect(replaced).toMatchObject(notChecked);
+
+      pass(MINUTE);
+      const [notes] = await rounds.checkAll();
+      expect(notes).toMatchObject({ status: "healthy", healthy: true });
+    });
+
+    it("goes by when it was created while Docker says no more of it", async () => {
+      docker.answers[NAS] = dockerWith([publishing("notes-service")]);
+      const Created = Date.now() / 1000 + 10;
+      const created = await roundWith(() =>
+        takeContainersOver([{ ...next, Created } as typeof next], refuses),
+      );
+      expect(created).toMatchObject(notChecked);
+    });
+
+    it("gives a project without a container nothing of one that has gone", async () => {
+      docker.answers[NAS] = dockerWith([publishing("old-client")]);
+      expect((await rounds.checkAll())[0].status).toBe("down");
+      pass(MINUTE);
+      expect(await roundWith(() => takeContainersOver([]))).toMatchObject(
+        notChecked,
+      );
+    });
+
+    it("keeps the failure of one that restarted meanwhile", async () => {
+      answers(502);
+      docker.answers[NAS] = dockerWith([publishing("notes-service")]);
+      expect((await rounds.checkAll())[0].status).toBe("down");
+      pass(MINUTE);
+      const again = await roundWith(() =>
+        takeContainersOver(
+          [publishing("notes-service", "running", "Up 1 second")],
+          startedNow,
+        ),
+      );
+      expect(again).toMatchObject({ status: "down", error: "HTTP 502" });
+    });
   });
 });

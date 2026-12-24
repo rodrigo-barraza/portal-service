@@ -16,6 +16,7 @@ export type ContainerReading = Pick<
   | "device"
   | "state"
   | "status"
+  | "created"
   | "ports"
   | "lifecycle"
   | "protected"

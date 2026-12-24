@@ -46,7 +46,8 @@ export interface HealthSurroundings {
 
 /** Whose response an address gave back, an answer or a failure. */
 export interface ResponseOrigin {
-  by: "own" | "other" | "undecided";
+  /** "nobody": what is there now hadn't come yet when the address was asked. */
+  by: "own" | "other" | "undecided" | "nobody";
   /** The entry's container: null when it has none, undefined when its Docker can't tell. */
   containerId: string | null | undefined;
 }
@@ -62,7 +63,7 @@ interface Address {
   port: number;
 }
 
-const RUNNING = "running";
+export const RUNNING = "running";
 
 export function isLoopbackHost(hostname: string): boolean {
   return (
