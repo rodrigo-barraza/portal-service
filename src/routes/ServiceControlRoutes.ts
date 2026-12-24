@@ -6,7 +6,8 @@ import { Router, type Request, type Response } from "express";
 import { getErrorMessage } from "@rodrigo-barraza/utilities-library";
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
 import { PROJECTS } from "../config.ts";
-import type { DeviceEntry, ProjectEntry } from "../types.ts";
+import type { ProjectEntry } from "../types.ts";
+import DockerStatsService from "../services/DockerStatsService.ts";
 import ServiceRegistryService from "../services/ServiceRegistryService.ts";
 import {
   CONTAINER_ACTIONS,
@@ -14,10 +15,15 @@ import {
   runContainerAction,
 } from "../services/docker/ContainerActions.ts";
 import {
+  withContainer,
+  type DockerTarget,
+} from "../services/docker/ContainerGuard.ts";
+import {
   getPreviousImage,
   rollbackToPreviousImage,
   type PreviousImageInfo,
 } from "../services/docker/ContainerRollback.ts";
+import { limitDockerCalls } from "../services/docker/DockerCallLimit.ts";
 import logger from "../utils/logger.ts";
 import { routeParam } from "../utils/http.ts";
 
@@ -26,8 +32,13 @@ const router = Router();
 interface ContainerTarget {
   service: ProjectEntry;
   dockerProject: string;
-  deviceId: string;
-  device: DeviceEntry;
+  docker: DockerTarget;
+}
+
+/** The containers changed: neither page may answer from before that. */
+function afterAction(deviceId: string): void {
+  DockerStatsService.expireLists(deviceId);
+  ServiceRegistryService.scheduleRecheck();
 }
 
 /** The project, its container name, and its Docker host — or a 404/400. */
@@ -52,25 +63,23 @@ function resolveContainerTarget(req: Request): ContainerTarget {
   return {
     service,
     dockerProject: service.dockerProject,
-    deviceId: target.id,
-    device: target.device,
+    docker: target,
   };
 }
 
 for (const action of CONTAINER_ACTIONS) {
   router.post(`/:id/${action}`, async (req: Request, res: Response) => {
-    const target = resolveContainerTarget(req);
+    const { service, dockerProject, docker } = resolveContainerTarget(req);
     const message = await runContainerAction(
-      target.device,
-      target.dockerProject,
+      docker,
+      dockerProject,
       action,
-      target.service.name,
-    );
-    ServiceRegistryService.scheduleRecheck();
+      service.name,
+    ).finally(() => afterAction(docker.id));
     res.json({
       success: true,
-      service: target.service.name,
-      device: target.deviceId,
+      service: service.name,
+      device: docker.id,
       message,
     });
   });
@@ -94,11 +103,11 @@ async function rollbackStatus(service: ProjectEntry): Promise<RollbackStatus> {
     return { available: false, reason: "No Docker API configured" };
   }
 
+  const imageName = service.dockerProject;
   let previousImage;
   try {
-    previousImage = await getPreviousImage(
-      target.device,
-      service.dockerProject,
+    previousImage = await limitDockerCalls(target.id, () =>
+      getPreviousImage(target.device, imageName),
     );
   } catch (error: unknown) {
     logger.warn(
@@ -145,31 +154,33 @@ router.get("/:id/rollback-status", async (req: Request, res: Response) => {
 });
 
 router.post("/:id/rollback", async (req: Request, res: Response) => {
-  const target = resolveContainerTarget(req);
-  logger.info(
-    `[Rollback] ${target.service.name} → swapping :latest and :previous`,
-  );
+  const { service, dockerProject, docker } = resolveContainerTarget(req);
+  logger.info(`[Rollback] ${service.name} → swapping :latest and :previous`);
 
+  let message: string;
   try {
-    await rollbackToPreviousImage(
-      target.device,
-      target.dockerProject,
-      target.dockerProject,
+    message = await withContainer(
+      docker,
+      dockerProject,
+      "rollback",
+      (container) =>
+        rollbackToPreviousImage(docker.device, dockerProject, container),
     );
   } catch (error: unknown) {
     logger.error(
-      `[Rollback] ${target.service.name} failed: ${getErrorMessage(error)}`,
+      `[Rollback] ${service.name} failed: ${getErrorMessage(error)}`,
     );
     throw error;
+  } finally {
+    afterAction(docker.id);
   }
 
-  logger.success(`[Rollback] ${target.service.name} rolled back and recreated`);
-  ServiceRegistryService.scheduleRecheck();
+  logger.success(`[Rollback] ${service.name}: ${message}`);
   res.json({
     success: true,
-    service: target.service.name,
-    device: target.deviceId,
-    message: "Rolled back to previous image and recreated container",
+    service: service.name,
+    device: docker.id,
+    message,
   });
 });
 

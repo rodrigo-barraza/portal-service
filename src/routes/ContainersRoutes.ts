@@ -4,6 +4,7 @@
 
 import { Router, type Request, type Response } from "express";
 import { HttpError } from "@rodrigo-barraza/utilities-library/service";
+import DockerStatsService from "../services/DockerStatsService.ts";
 import ServiceRegistryService from "../services/ServiceRegistryService.ts";
 import ScreenshotService from "../services/ScreenshotService.ts";
 import {
@@ -63,12 +64,14 @@ for (const action of CONTAINER_ACTIONS) {
     }
 
     const message = await runContainerAction(
-      target.device,
+      target,
       name,
       action,
       `${target.id}/${name}`,
-    );
-    ServiceRegistryService.scheduleRecheck();
+    ).finally(() => {
+      DockerStatsService.expireLists(target.id);
+      ServiceRegistryService.scheduleRecheck();
+    });
     res.json({ success: true, container: name, device: target.id, message });
   });
 }
