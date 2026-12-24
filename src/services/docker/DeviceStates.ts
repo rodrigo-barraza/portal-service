@@ -31,6 +31,14 @@ export function dockerTargets(deviceId?: string): DockerTarget[] {
     .map(([id, device]) => ({ id, device }));
 }
 
+/** Whether the registry still has this Docker behind the device. */
+export function isCurrent({ id, device }: DockerTarget): boolean {
+  return dockerTargets(id).some(
+    (target) => target.device.dockerApi === device.dockerApi,
+  );
+}
+
+/** Ask with a current target: one of a former Docker would start it anew. */
 export function stateOf({ id, device }: DockerTarget): DeviceState {
   const endpoint = device.dockerApi ?? "";
   let state = states.get(id);

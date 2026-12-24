@@ -11,7 +11,7 @@ import logger from "../../utils/logger.ts";
 import { BackgroundReading } from "./BackgroundReading.ts";
 import type { DockerTarget } from "./ContainerGuard.ts";
 import { resolveDockerDevice } from "./ContainerActions.ts";
-import { stateOf } from "./DeviceStates.ts";
+import { isCurrent, stateOf } from "./DeviceStates.ts";
 import { limitDockerCalls } from "./DockerCallLimit.ts";
 import { getPreviousImage, type PreviousImageInfo } from "./ImageTags.ts";
 
@@ -87,12 +87,15 @@ export function expireRollback(target: DockerTarget, imageName: string): void {
   known.get(keyOf(target, imageName))?.reading.expire();
 }
 
-/** Wait for an image that is due to be read; one that no project has never is. */
+/**
+ * Wait for an image that is due to be read. There is none to read where no
+ * project has it, or where the device has another Docker by now.
+ */
 export async function refreshRollback(
   target: DockerTarget,
   imageName: string,
 ): Promise<void> {
-  if (known.has(keyOf(target, imageName))) {
+  if (isCurrent(target) && known.has(keyOf(target, imageName))) {
     await look(target, imageName).refreshed;
   }
 }
