@@ -406,6 +406,26 @@ describe("a rollback that fails", () => {
       expect(replacement().running).toBe(true);
     });
 
+    it("goes by the ids when nobody can tell the names either", async () => {
+      looksAfterwards(() => {});
+      const { before } = engine;
+      engine.before = (call) => {
+        void before(call);
+        const refused = Object.keys(engine.failures).length > 0;
+        if (!refused) return;
+        engine.failures["POST /containers/:ref/rename"] = "status";
+        engine.failures["GET /containers/:ref/json"] = "timeout";
+      };
+      const message = await rollback().catch((error: Error) => error.message);
+      const idOf = ({ id }: FakeContainer) => id.slice(0, 12);
+      expect(message).toContain(
+        `so the original was not started again. Remove ${idOf(replacement())}, then start ${idOf(original)}.`,
+      );
+      // The names that a guess would have mixed up
+      expect(replacement().name).toBe(NAME);
+      expect(original.name).toMatch(/^notes-service-rollback-old-/);
+    });
+
     it("looks again, and starts the original once it is seen stopped", async () => {
       let looks = 0;
       looksAfterwards(() => {
@@ -444,7 +464,7 @@ describe("a rollback that fails", () => {
       }
     };
     await expect(rollback()).rejects.toThrow(
-      /Docker does not tell what is called notes-service now, so the original was not started again\./,
+      /Docker does not tell what is called notes-service now, so the original was not started again\. Find that out, then start notes-service-rollback-old-\w+\./,
     );
     expect(original.running).toBe(false);
   });

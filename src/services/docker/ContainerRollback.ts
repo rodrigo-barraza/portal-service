@@ -140,6 +140,25 @@ async function removeContainer(
   }
 }
 
+/**
+ * What a person can find a container by: its name when it was just seen to
+ * have it, else its id. A name it only should have may be another one's.
+ */
+function handleOf(containerId: string, seen: Sighting): string {
+  const name = typeof seen === "object" ? seen.Name?.replace(/^\//, "") : null;
+  return name || containerId.slice(0, 12);
+}
+
+async function currentHandle(
+  { device, timing }: RollbackPlan,
+  containerId: string,
+): Promise<string> {
+  return handleOf(
+    containerId,
+    await lookAt(device, containerId, timing.pollMs),
+  );
+}
+
 /** What to say of a container that Docker would not remove. */
 function leftBehind(name: string): string {
   return ` The failed replacement could not be removed: delete ${name}, or Docker may start it again.`;
@@ -201,8 +220,9 @@ async function createReplacement(
       );
     }
   } catch (error: unknown) {
-    const isRemoved = await removeContainer(plan, replacementId);
-    const left = isRemoved ? "" : leftBehind(newName);
+    const left = (await removeContainer(plan, replacementId))
+      ? ""
+      : leftBehind(await currentHandle(plan, replacementId));
     throw new HttpError(`${getErrorMessage(error)}${left}`, 502);
   }
   return replacementId;
@@ -290,13 +310,14 @@ async function clearReplacement(
     return { name: newName, seen: "gone" };
   }
   await attempt(stop(device, replacementId));
-  await giveName(plan, replacementId, newName);
+  const isNamed = await giveName(plan, replacementId, newName);
   if (await removeContainer(plan, replacementId)) {
     return { name: newName, seen: "gone" };
   }
   const seen = await lookAt(device, replacementId, timing.pollMs);
-  const name = typeof seen === "object" ? seen.Name : null;
-  return { name: name?.replace(/^\//, "") ?? newName, seen };
+  const name =
+    seen === "unknown" && isNamed ? newName : handleOf(replacementId, seen);
+  return { name, seen };
 }
 
 /**
@@ -309,16 +330,19 @@ async function putBack(
   plan: RollbackPlan,
   replacementId: string,
 ): Promise<string> {
-  const { device, container, oldName, timing } = plan;
+  const { device, container, timing } = plan;
   const left = await clearReplacement(plan, replacementId);
   const holder = (await giveName(plan, container.id, container.name))
     ? { Id: container.id }
     : await lookAt(device, container.name, timing.pollMs);
   const holderId = typeof holder === "object" ? holder.Id : null;
+  const name =
+    holderId === container.id
+      ? container.name
+      : await currentHandle(plan, container.id);
   if (holderId && ![container.id, replacementId].includes(holderId)) {
-    return `Another container has taken the name ${container.name} meanwhile, so the original was left stopped as ${oldName}.`;
+    return `Another container has taken the name ${container.name} meanwhile, so the original was left stopped as ${name}.`;
   }
-  const name = holderId === container.id ? container.name : oldName;
 
   if (plan.wasRunning && !isKnownToRest(left.seen)) {
     const reason =
@@ -328,11 +352,13 @@ async function putBack(
     return `${reason}, so the original was not started again. Remove ${left.name}, then start ${name}.`;
   }
   if (plan.wasRunning && holder === "unknown") {
-    return `Docker does not tell what is called ${container.name} now, so the original was not started again. Look for ${container.name} and ${oldName}, then start the original.`;
+    return `Docker does not tell what is called ${container.name} now, so the original was not started again. Find that out, then start ${name}.`;
   }
 
   const notes = [
-    name === container.name ? "" : ` It is now called ${name}.`,
+    name === container.name
+      ? ""
+      : ` It did not get its name back: look for ${name}.`,
     left.seen === "gone" ? "" : leftBehind(left.name),
   ].join("");
   if (!plan.wasRunning) {
@@ -376,7 +402,7 @@ export async function rollbackToPreviousImage(
   const done = plan.wasRunning
     ? "Rolled back to previous image and recreated container"
     : "Rolled back to previous image; the container stays stopped, as it was";
-  return removed
-    ? done
-    : `${done}. The replaced container could not be removed: delete ${plan.oldName}, or Docker may start it again.`;
+  if (removed) return done;
+  const left = await currentHandle(plan, container.id);
+  return `${done}. The replaced container could not be removed: delete ${left}, or Docker may start it again.`;
 }
