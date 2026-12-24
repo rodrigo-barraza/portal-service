@@ -100,7 +100,10 @@ function readText(path: string): Promise<string> {
   return readFile(path, "utf8").catch(() => "");
 }
 
-async function readVolume(path: string): Promise<CapacityReading | null> {
+/** The volume that holds `path`; null when it cannot be read. */
+export async function readVolume(
+  path: string,
+): Promise<CapacityReading | null> {
   try {
     const stats = await statfs(path);
     const total = stats.blocks * stats.bsize;
