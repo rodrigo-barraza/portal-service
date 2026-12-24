@@ -104,6 +104,38 @@ export let PROJECTS: Record<string, ProjectEntry> = {};
 export let INFRASTRUCTURE: Record<string, InfrastructureEntry> = {};
 export let ANALYTICS_PROPERTIES: AnalyticsProperty[] = [];
 
+function infrastructureOf(
+  registry: VaultRegistry,
+): Record<string, InfrastructureEntry> {
+  const infra: Record<string, InfrastructureEntry> = {};
+
+  const infraTypeLabels: Record<string, string> = {
+    database: "Database",
+    "object-store": "Store",
+    inference: "Inference",
+  };
+
+  for (const item of registry.infrastructure || []) {
+    infra[item.id] = {
+      name: item.label,
+      type: item.type,
+      projectType: infraTypeLabels[item.type] || "Infrastructure",
+      url: item.url || "",
+      port: item.defaultPort || null,
+      healthPath: item.healthPath || null,
+      environment: "Production",
+      visibility: "internal",
+      device: item.device || "synology",
+      domain: item.domain || null,
+      deployTier: item.deployTier ?? 0,
+      watchdog: item.watchdog || null,
+      dependsOn: [],
+    };
+  }
+
+  return infra;
+}
+
 export function initializeRegistry(registry: VaultRegistry) {
   if (!registry || !registry.projects) {
     logger.warn("No registry data — PROJECTS and INFRASTRUCTURE will be empty");
@@ -154,32 +186,7 @@ export function initializeRegistry(registry: VaultRegistry) {
       domain: service.domain || null,
     }));
 
-  const infra: Record<string, InfrastructureEntry> = {};
-
-  const infraTypeLabels: Record<string, string> = {
-    database: "Database",
-    "object-store": "Store",
-    inference: "Inference",
-  };
-
-  for (const item of registry.infrastructure || []) {
-    infra[item.id] = {
-      name: item.label,
-      type: item.type,
-      projectType: infraTypeLabels[item.type] || "Infrastructure",
-      url: item.url || "",
-      port: item.defaultPort || null,
-      healthPath: item.healthPath || null,
-      environment: "Production",
-      visibility: "internal",
-      device: item.device || "synology",
-      domain: item.domain || null,
-      deployTier: item.deployTier ?? 0,
-      watchdog: item.watchdog || null,
-      dependsOn: [],
-    };
-  }
-
+  const infra = infrastructureOf(registry);
   INFRASTRUCTURE = infra;
 
   const devices: Record<string, DeviceEntry> = {};
