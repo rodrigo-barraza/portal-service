@@ -57,6 +57,7 @@ export function setup(
     alertCooldownMs: 10 * MINUTE,
     deviceOutageWindowMs: 10 * MINUTE,
     deviceHoldMs: 90_000,
+    reportSettleMs: 10_000,
     deviceCalmMs: 5 * MINUTE,
   };
   return { alerts, pullTargets, webhook };

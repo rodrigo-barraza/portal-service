@@ -228,6 +228,35 @@ describe("a restart", () => {
   });
 });
 
+describe("a registry that changes between two passes", () => {
+  it("tells nothing of what was switched off, also when another's heartbeat comes first", async () => {
+    const pushTargets = [
+      { id: "lupos-bot", name: "Lupos Bot", device: null },
+      { id: "messages", name: "Messages", device: null },
+    ];
+    const { alerts, pullTargets, webhook } = setup({
+      pushTargets,
+      pullTargets: [target("notes-service", false)],
+    });
+    await WatchdogService.evaluate(T0);
+    webhook.refuses = true;
+    WatchdogService.recordHeartbeat("messages", { failed: true, nowMs: T0 });
+    await WatchdogService.evaluate(T0 + 2 * MINUTE);
+    webhook.refuses = false;
+
+    pullTargets.length = 0;
+    pushTargets.pop();
+    WatchdogService.recordHeartbeat("lupos-bot", {
+      nowMs: T0 + 2 * MINUTE + 1000,
+    });
+    await WatchdogService.settled();
+    expect(alerts).toEqual([]);
+    expect(WatchdogService.getStates().map(({ id }) => id)).toEqual([
+      "lupos-bot",
+    ]);
+  });
+});
+
 describe("one thing after the other", () => {
   it("does not start a heartbeat while a pass is still sending", async () => {
     const pushTargets = [{ id: "lupos-bot", name: "Lupos Bot", device: null }];
@@ -352,7 +381,7 @@ describe("the daily message", () => {
     expect(after.alerts.join()).not.toContain("Still down");
   });
 
-  it("goes on where the webhook refused, with the same words", async () => {
+  it("goes on where the webhook refused, with what still holds then", async () => {
     const pullTargets = Array.from({ length: 40 }, (_, index) =>
       target(`service-${index}`, false, {
         downSinceMs: NINE - (index + 2) * DAY,
@@ -373,17 +402,25 @@ describe("the daily message", () => {
       taken++;
     };
     await WatchdogService.evaluate(NINE);
-    await WatchdogService.evaluate(NINE + MINUTE);
     expect(alerts).toHaveLength(1);
+    // The longest outages were told; these two are among what is left
+    expect(alerts[0]).toContain("**service-39**");
+    expect(alerts[0]).not.toMatch(/\*\*service-[01]\*\*/);
 
-    // Also across a restart
-    const after = restart({ pullTargets, store });
+    // Service 0 is switched off, service 1 recovers, and one restart
+    const left = pullTargets.slice(1);
+    const after = restart({ pullTargets: left, store });
+    for (const entry of left) entry.healthy = null;
+    await WatchdogService.evaluate(NINE + MINUTE);
+    expect(after.alerts).toEqual([]);
+    for (const entry of left) entry.healthy = entry.id === "service-1";
     await WatchdogService.evaluate(NINE + 2 * MINUTE);
     await WatchdogService.evaluate(NINE + 3 * MINUTE);
     const report = [...alerts, ...after.alerts].join("\n").split("\n");
-    expect(after.alerts.length).toBeGreaterThan(0);
-    expect(report.filter((line) => line.startsWith("•"))).toHaveLength(40);
-    expect(new Set(report).size).toBe(41);
+    const told = report.filter((line) => line.startsWith("•"));
+    expect(told).toHaveLength(38);
+    expect(new Set(told).size).toBe(38);
+    expect(told.join()).not.toMatch(/\*\*service-[01]\*\*/);
   });
 
   it("does not settle the day before everything was looked at", async () => {

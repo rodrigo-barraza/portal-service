@@ -220,3 +220,68 @@ describe("a device failing at once", () => {
     expect(alerts[0]).toContain("4 of the 5");
   });
 });
+
+describe("pushers on one device", () => {
+  const SECOND = 1000;
+  const pushTargets = [
+    { id: "lupos-bot", name: "Lupos Bot", device: NAS },
+    { id: "messages", name: "Messages", device: NAS },
+  ];
+
+  function beat(id: string, nowMs: number, failed = false) {
+    WatchdogService.recordHeartbeat(id, { failed, nowMs });
+    return WatchdogService.settled();
+  }
+
+  // A pass comes long after both reports, or right between the two
+  it.each([20, 0.5])(
+    "tells two failures a second apart in one message, with a pass %d s after the first",
+    async (passAfterSeconds) => {
+      const { alerts } = setup({ pushTargets });
+      for (const { id } of pushTargets) await beat(id, T0);
+      const failedAtMs = T0 + MINUTE;
+      const reports: Array<[number, () => Promise<void>]> = [
+        [0, () => beat("lupos-bot", failedAtMs, true)],
+        [1, () => beat("messages", failedAtMs + SECOND, true)],
+        [
+          passAfterSeconds,
+          () =>
+            WatchdogService.evaluate(failedAtMs + passAfterSeconds * SECOND),
+        ],
+      ];
+      for (const [, run] of reports.toSorted(([a], [b]) => a - b)) await run();
+      await WatchdogService.evaluate(failedAtMs + 40 * SECOND);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toContain("2 of the 2");
+      expect(WatchdogService.getState("lupos-bot")?.alertedDown).toBe(true);
+    },
+  );
+
+  it("tells a failure of one alone at the next pass, and its recovery at once", async () => {
+    const { alerts } = setup({ pushTargets });
+    for (const { id } of pushTargets) await beat(id, T0);
+    await beat("lupos-bot", T0 + MINUTE, true);
+    expect(WatchdogService.getState("lupos-bot")?.status).toBe("down");
+    // The other one's beat is no pass
+    await beat("messages", T0 + MINUTE + 20 * SECOND);
+    expect(alerts).toEqual([]);
+    await WatchdogService.evaluate(T0 + MINUTE + 30 * SECOND);
+    expect(alerts).toEqual([
+      "🔴 **Lupos Bot** is DOWN — explicit failure report",
+    ]);
+    await beat("lupos-bot", T0 + 2 * MINUTE);
+    expect(alerts).toHaveLength(2);
+    expect(alerts[1]).toContain("recovered");
+  });
+
+  it("tells it in one message when both fall silent, a beat apart", async () => {
+    const { alerts } = setup({ pushTargets });
+    // The first runs out of its grace two passes before the second
+    await beat("lupos-bot", T0 - SECOND);
+    await beat("messages", T0 + 55 * SECOND);
+    for (let pass = 1; pass <= 14; pass++)
+      await WatchdogService.evaluate(T0 + (pass * MINUTE) / 2);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("2 of the 2");
+  });
+});

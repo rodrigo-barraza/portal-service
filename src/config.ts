@@ -266,6 +266,9 @@ export const WATCHDOG_DEVICE_OUTAGE_WINDOW_MS = 10 * 60_000;
 // down. A confirmed alert waits this long, a round and the pass that reads
 // it, while others on its device are failing too.
 export const WATCHDOG_DEVICE_HOLD_MS = 90_000;
+// What fails together on one device reports it within seconds. A /fail there
+// is this old before a pass tells of it, so that no pass falls in between.
+export const WATCHDOG_REPORT_SETTLE_MS = 10_000;
 // Most of a device must hold this long before it is called back with some
 // of it still down; with nothing left down it is called back at once.
 export const WATCHDOG_DEVICE_CALM_MS = 5 * 60_000;

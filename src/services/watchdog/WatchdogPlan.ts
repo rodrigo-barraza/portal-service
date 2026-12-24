@@ -25,9 +25,18 @@ export interface AlertTimings {
   deviceOutageWindowMs: number;
   /** How long an alert may wait for the rest of its device to be confirmed too. */
   deviceHoldMs: number;
+  /** How old a pusher's failure must be when others are watched on its device. */
+  reportSettleMs: number;
   /** How long most of a device must hold before it is called back. */
   deviceCalmMs: number;
 }
+
+/**
+ * What is being planned for: a pass, which looked at every device whole, or
+ * one heartbeat in between, when the rest of its device may be about to
+ * report as well.
+ */
+export type PlanOccasion = "pass" | "heartbeat";
 
 export interface Alert {
   line: string;
@@ -187,7 +196,8 @@ export function updateOutages(
 
 /**
  * Whether a target's alert waits: others on its device are failing too but
- * aren't confirmed yet, and one message may soon speak for all of them.
+ * aren't confirmed yet, or may be about to report it, and one message may
+ * soon speak for all of them.
  */
 function isHeld(
   state: WatchdogState,
@@ -197,6 +207,8 @@ function isHeld(
 ): boolean {
   const dueAtMs = confirmedAtMs(state, timings);
   if (dueAtMs === null || nowMs >= dueAtMs + timings.deviceHoldMs) return false;
+  if (state.mode === "push" && nowMs < dueAtMs + timings.reportSettleMs)
+    return onDevice.length > 1;
   return onDevice.some(
     (other) =>
       other.missedCheck ||
@@ -282,47 +294,67 @@ function planTarget(
   };
 }
 
-/** Every message due now: devices first, then the targets no device speaks for. */
+/** The message for a device as a whole, when one is due. */
+function planDevice(
+  outage: DeviceOutage,
+  onDevice: WatchdogState[],
+  timings: AlertTimings,
+  nowMs: number,
+  occasion: PlanOccasion,
+): Alert | null {
+  if (outage.phase === "open")
+    return planDeviceBack(outage, onDevice, timings, nowMs);
+  if (outage.phase !== "pending" || occasion !== "pass") return null;
+
+  const inCooldown =
+    outage.lastAlertAtMs !== null &&
+    nowMs - outage.lastAlertAtMs < timings.alertCooldownMs;
+  const members = deviceOutageMembers(onDevice, timings, nowMs, outage.sinceMs);
+  return members && !inCooldown
+    ? planDeviceDown(outage, members, watchedOn(onDevice, nowMs).length)
+    : null;
+}
+
+/** Whether a target says nothing of its own now, for the sake of its device. */
+function leavesItToDevice(
+  state: WatchdogState,
+  outage: DeviceOutage | undefined,
+  onDevice: WatchdogState[],
+  timings: AlertTimings,
+  nowMs: number,
+  occasion: PlanOccasion,
+): boolean {
+  if (state.status !== "down" || outage?.phase === "open") return false;
+  if (occasion === "heartbeat" && onDevice.length > 1) return true;
+  // Its message speaks for them, also while its cooldown holds it back
+  if (outage?.phase === "pending")
+    return (state.noticedDownAtMs ?? 0) >= outage.sinceMs;
+  return isHeld(state, onDevice, timings, nowMs);
+}
+
+/**
+ * Every message due now: devices first, then the targets no device speaks
+ * for. A heartbeat brings out recoveries, and failures only where nothing
+ * else is watched on the device; the rest waits for the next pass.
+ */
 export function planAlerts(
   states: WatchdogState[],
   outages: Map<string, DeviceOutage>,
   timings: AlertTimings,
   nowMs: number,
+  occasion: PlanOccasion = "pass",
 ): Alert[] {
   const alerts: Alert[] = [];
   const spokenFor = new Set<WatchdogState>();
 
   for (const { device, onDevice } of groupByDevice(states).values()) {
     const outage = outages.get(device.id);
-    if (outage?.phase === "open") {
-      const back = planDeviceBack(outage, onDevice, timings, nowMs);
-      if (back) alerts.push(back);
-    } else if (outage?.phase === "pending") {
-      // Its message speaks for them, also while its cooldown holds it back
-      for (const state of onDevice) {
-        if (
-          state.status === "down" &&
-          (state.noticedDownAtMs ?? 0) >= outage.sinceMs
-        )
-          spokenFor.add(state);
-      }
-      const inCooldown =
-        outage.lastAlertAtMs !== null &&
-        nowMs - outage.lastAlertAtMs < timings.alertCooldownMs;
-      const members = deviceOutageMembers(
-        onDevice,
-        timings,
-        nowMs,
-        outage.sinceMs,
-      );
-      if (members && !inCooldown)
-        alerts.push(
-          planDeviceDown(outage, members, watchedOn(onDevice, nowMs).length),
-        );
-    } else {
-      for (const state of onDevice) {
-        if (isHeld(state, onDevice, timings, nowMs)) spokenFor.add(state);
-      }
+    const alert =
+      outage && planDevice(outage, onDevice, timings, nowMs, occasion);
+    if (alert) alerts.push(alert);
+    for (const state of onDevice) {
+      if (leavesItToDevice(state, outage, onDevice, timings, nowMs, occasion))
+        spokenFor.add(state);
     }
   }
 

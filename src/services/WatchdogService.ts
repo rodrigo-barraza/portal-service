@@ -29,7 +29,10 @@
 // costs only that memory: alerting goes on from what this process sees.
 //
 // Heartbeats and passes go through one queue: each reads the saved state
-// back first if nobody has yet, and none sees another half done.
+// back first if nobody has yet, and none sees another half done. Both bring
+// the state in line with the registry before anything is sent, but only a
+// pass announces a failure on a device where more is watched: right after a
+// heartbeat, what failed with it may not have reported yet.
 //
 // The watchdog itself has the usual blind spot: it can't report its own
 // host going down — that needs a watcher outside the NAS.
@@ -47,6 +50,7 @@ import {
   WATCHDOG_DEVICE_CALM_MS,
   WATCHDOG_DEVICE_HOLD_MS,
   WATCHDOG_DEVICE_OUTAGE_WINDOW_MS,
+  WATCHDOG_REPORT_SETTLE_MS,
 } from "../config.ts";
 import logger from "../utils/logger.ts";
 import { newDailyProgress, sendDailyReport } from "./watchdog/DailyReport.ts";
@@ -55,6 +59,7 @@ import {
   planAlerts,
   updateOutages,
   type AlertTimings,
+  type PlanOccasion,
 } from "./watchdog/WatchdogPlan.ts";
 import {
   adoptState,
@@ -127,6 +132,7 @@ const defaultDeps: WatchdogDeps = {
   alertCooldownMs: WATCHDOG_ALERT_COOLDOWN_MS,
   deviceOutageWindowMs: WATCHDOG_DEVICE_OUTAGE_WINDOW_MS,
   deviceHoldMs: WATCHDOG_DEVICE_HOLD_MS,
+  reportSettleMs: WATCHDOG_REPORT_SETTLE_MS,
   deviceCalmMs: WATCHDOG_DEVICE_CALM_MS,
 };
 
@@ -175,7 +181,7 @@ export default class WatchdogService {
         observeUp(state, nowMs);
         state.lastReason = options.reason || null;
       }
-      await WatchdogService._deliverDue(nowMs);
+      await WatchdogService._reconcileAndDeliver(nowMs, "heartbeat");
       await WatchdogService._persist();
     }).catch((error: unknown) => {
       logger.error(`[Watchdog] Heartbeat failed: ${getErrorMessage(error)}`);
@@ -200,10 +206,19 @@ export default class WatchdogService {
   private static async _evaluate(nowMs: number): Promise<void> {
     if (!WatchdogService.deps.isRegistryLoaded()) return;
     await WatchdogService._restore(nowMs);
-    WatchdogService._observe(nowMs);
-    await WatchdogService._deliverDue(nowMs);
+    await WatchdogService._reconcileAndDeliver(nowMs, "pass");
     await WatchdogService._sendDailyReport(nowMs);
     await WatchdogService._persist();
+  }
+
+  /** Never one without the other: what was due may be watched no longer. */
+  private static async _reconcileAndDeliver(
+    nowMs: number,
+    occasion: PlanOccasion,
+  ): Promise<void> {
+    if (!WatchdogService.deps.isRegistryLoaded()) return;
+    WatchdogService._reconcile(nowMs);
+    await WatchdogService._deliverDue(nowMs, occasion);
   }
 
   /** Read the saved states back at the start, before the first pass is due. */
@@ -251,8 +266,8 @@ export default class WatchdogService {
     WatchdogService.deps = defaultDeps;
   }
 
-  /** Fold this pass's observations into the state. */
-  private static _observe(nowMs: number): void {
+  /** Bring the state in line with the registry and with what is observed now. */
+  private static _reconcile(nowMs: number): void {
     const { deps } = WatchdogService;
     const liveIds = new Set<string>();
 
@@ -268,7 +283,12 @@ export default class WatchdogService {
         state.lastHeartbeatAtMs,
         state.listeningSinceMs ?? 0,
       );
-      if (nowMs - silentFromMs > deps.pushGraceMs) {
+      const silentForMs = nowMs - silentFromMs;
+      // Pushers that stop together run out of their grace up to a beat
+      // apart; the first to do so waits for one that is late as well.
+      state.missedCheck =
+        state.status === "up" && silentForMs > deps.pushGraceMs / 2;
+      if (silentForMs > deps.pushGraceMs) {
         observeDown(
           state,
           nowMs,
@@ -308,10 +328,19 @@ export default class WatchdogService {
   }
 
   /** Send everything due, and save after each message the webhook took. */
-  private static async _deliverDue(nowMs: number): Promise<void> {
+  private static async _deliverDue(
+    nowMs: number,
+    occasion: PlanOccasion,
+  ): Promise<void> {
     const current = [...states.values()];
     updateOutages(current, outages, WatchdogService.deps, nowMs);
-    const alerts = planAlerts(current, outages, WatchdogService.deps, nowMs);
+    const alerts = planAlerts(
+      current,
+      outages,
+      WatchdogService.deps,
+      nowMs,
+      occasion,
+    );
     for (const { message, items } of packLines(alerts)) {
       // The rest is due again next pass; a webhook that refuses one
       // message is not worth a second try right away.

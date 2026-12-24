@@ -1,7 +1,8 @@
 // ─── Daily Report ───────────────────────────────────────────
 // Once a day: what has been down for over a day, or nothing when nothing
-// has. A long list takes several messages; which of them went out is
-// remembered, so a refusal in the middle repeats none of them.
+// has. A long list takes several messages; which targets were told of is
+// remembered, so a refusal in the middle repeats none of them, and what is
+// left is looked at again before it is told.
 
 import { MILLISECONDS_PER_MINUTE } from "@rodrigo-barraza/utilities-library";
 import {
@@ -14,8 +15,8 @@ import { FIRST_LOOK_MS, type WatchdogState } from "./WatchdogState.ts";
 export interface DailyProgress {
   /** The last day that was reported in full, or had nothing to report. */
   lastDay: string | null;
-  /** A report of which a part went out. Its words stay as they were begun. */
-  report: { day: string; messages: string[]; sent: number } | null;
+  /** A report of which a part went out, with the ids it told of. */
+  report: { day: string; toldIds: string[] } | null;
 }
 
 export function newDailyProgress(): DailyProgress {
@@ -52,24 +53,17 @@ export async function sendDailyReport(
   const day = dailyMessageDue(nowMs, progress.lastDay);
   if (!day) return;
 
-  let { report } = progress;
-  if (report?.day !== day) {
-    if (!isEverythingSeen(states, startedAtMs, nowMs)) return;
-    const lines = stillDownLines(
-      states.filter((state) => state.isObserved),
-      nowMs,
-    );
-    report = {
-      day,
-      messages: packLines(lines).map(({ message }) => message),
-      sent: 0,
-    };
-  }
+  if (!isEverythingSeen(states, startedAtMs, nowMs)) return;
 
-  while (report.sent < report.messages.length) {
-    if (!(await send(report.messages[report.sent]))) return;
-    report.sent++;
-    progress.report = report;
+  const toldIds = progress.report?.day === day ? progress.report.toldIds : [];
+  const lines = stillDownLines(
+    states.filter((state) => state.isObserved && !toldIds.includes(state.id)),
+    nowMs,
+  );
+  for (const { message, items } of packLines(lines)) {
+    if (!(await send(message))) return;
+    toldIds.push(...items.flatMap(({ id }) => id ?? []));
+    progress.report = { day, toldIds };
     await save();
   }
   progress.lastDay = day;

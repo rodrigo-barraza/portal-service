@@ -108,11 +108,17 @@ export function dailyMessageDue(
     : null;
 }
 
+/** A line of the daily message, and the target it tells of; its heading tells of none. */
+export interface StillDownLine {
+  line: string;
+  id: string | null;
+}
+
 /** The "Still down" lines: all that has been down for over a day, longest first; empty when nothing has. */
 export function stillDownLines(
   states: WatchdogState[],
   nowMs: number,
-): Array<{ line: string }> {
+): StillDownLine[] {
   const lasting = states
     .flatMap((state) =>
       state.status === "down" && state.unhealthySinceMs !== null
@@ -124,9 +130,10 @@ export function stillDownLines(
   if (lasting.length === 0) return [];
 
   return [
-    { line: "**Still down** after more than a day:" },
+    { line: "**Still down** after more than a day:", id: null },
     ...lasting.map(({ state, downForMs }) => ({
       line: `• **${state.name}** for ${formatDuration(downForMs)} — ${state.lastReason ?? "health check failing"}`,
+      id: state.id,
     })),
   ];
 }
