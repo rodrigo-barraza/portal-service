@@ -11,7 +11,14 @@ import DockerStatsService from "../DockerStatsService.ts";
 /** The parts of a container a verdict reads. */
 export type ContainerReading = Pick<
   ContainerStats,
-  "name" | "device" | "state" | "status" | "ports" | "lifecycle" | "protected"
+  | "id"
+  | "name"
+  | "device"
+  | "state"
+  | "status"
+  | "ports"
+  | "lifecycle"
+  | "protected"
 >;
 
 let containersByDevice = new Map<string, ContainerReading[]>();

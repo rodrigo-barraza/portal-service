@@ -25,6 +25,7 @@ import { runProbeWithin } from "./health/ProbeLimiter.ts";
 import {
   failedProbe,
   healthFields,
+  recordProbe,
   type ProbeFields,
   type ProbeRecord,
 } from "./health/ProbeRecord.ts";
@@ -100,20 +101,20 @@ export default class InfrastructureRegistryService {
         null,
     );
 
-    const records = await probeBesideContainers(() =>
+    const checked = await probeBesideContainers(() =>
       Promise.all(
-        probed.map(async ([id, infra]): Promise<[string, ProbeRecord]> => [
-          id,
-          {
-            target: infrastructureTarget(infra),
-            fields: await InfrastructureRegistryService._checkInfra(id, infra),
-          },
-        ]),
+        probed.map(async ([id, infra]) => ({
+          subject: infrastructureSubject(id, infra),
+          target: infrastructureTarget(infra),
+          fields: await InfrastructureRegistryService._checkInfra(id, infra),
+        })),
       ),
     );
 
     probes.clear();
-    for (const [id, record] of records) probes.set(id, record);
+    const beside = currentSurroundings();
+    for (const { subject, target, fields } of checked)
+      probes.set(subject.id, recordProbe(subject, target, fields, beside));
     return InfrastructureRegistryService.list();
   }
 

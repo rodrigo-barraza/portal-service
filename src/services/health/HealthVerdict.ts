@@ -44,9 +44,17 @@ export interface HealthSurroundings {
   deviceOfHost: (hostname: string) => string | null;
 }
 
+/** Whose response an address gave back, an answer or a failure. */
+export interface ResponseOrigin {
+  by: "own" | "other" | "undecided";
+  /** The entry's container: null when it has none, undefined when its Docker can't tell. */
+  containerId: string | null | undefined;
+}
+
 export interface HealthJudgement extends HealthVerdict {
-  /** Whether what its address gave back, an answer or a failure, is known to be its own. */
+  /** Whether what its address gave back can be shown as the entry's own. */
   isOwnResponse: boolean;
+  origin: ResponseOrigin;
 }
 
 interface Address {
@@ -271,11 +279,21 @@ function judgeBy(
 ): HealthJudgement {
   const own = findOwnContainer(subject, surroundings);
   const container = toHealthContainer(own, surroundings);
+  const containerId = surroundings.containers.has(subject.device)
+    ? (own?.id ?? null)
+    : undefined;
   const verdict = (
     status: HealthVerdict["status"],
     statusReason: string | null,
-    isOwnResponse = false,
-  ): HealthJudgement => ({ status, statusReason, container, isOwnResponse });
+    by: ResponseOrigin["by"] = "other",
+    isOwnResponse = by === "own",
+  ): HealthJudgement => ({
+    status,
+    statusReason,
+    container,
+    isOwnResponse,
+    origin: { by, containerId },
+  });
 
   const neverProbed = notProbedReason(subject, surroundings);
   if (neverProbed) return verdict("unmonitored", neverProbed);
@@ -284,17 +302,24 @@ function judgeBy(
   // Without a container, nothing says the entry should be running at all.
   const deployed = Boolean(subject.dockerProject) || own !== null;
 
-  // It can't have answered, so whatever came back is something else's
+  const occupant = findOccupant(subject, own, surroundings);
+
+  // It can't have answered, so whatever came back is something else's. But
+  // one that keeps restarting fails by itself, seen running or not.
   if (own && own.state !== RUNNING)
-    return verdict("down", stoppedContainerWords(own));
+    return verdict(
+      "down",
+      stoppedContainerWords(own),
+      own.state === "restarting" && !occupant ? "own" : "other",
+      false,
+    );
 
   // Whether the address works or fails, it says nothing about an entry
   // that isn't the one behind it.
-  const occupant = findOccupant(subject, own, surroundings);
   if (occupant && occupant !== "undecided")
     return verdict(
       deployed ? "down" : "unmonitored",
-      `${occupant.name} ${probe.healthy ? "answers" : "runs"} at its address, so nothing is known about ${subject.name} itself`,
+      `${occupant.name} runs at its address, so nothing is known about ${subject.name} itself`,
     );
 
   if (probe.healthy) {
@@ -302,19 +327,20 @@ function judgeBy(
       return verdict(
         "unknown",
         "Something answers, but another project is registered at the same address and we can't tell which one it is",
+        "undecided",
       );
     if (probe.error)
       return verdict(
         "healthy",
         "It missed its last check and is being checked again",
-        true,
+        "own",
       );
     return verdict(
       "healthy",
       container?.health === "unhealthy"
         ? "It answers, but its container's own health check fails"
         : null,
-      true,
+      "own",
     );
   }
 
@@ -324,18 +350,20 @@ function judgeBy(
     return verdict(
       deployed ? "down" : "unknown",
       `Another project is registered at the same address, and we can't tell which one fails there: ${failure}`,
+      "undecided",
     );
   if (subject.watchdog === "off" && !deployed)
     return verdict(
       "unmonitored",
       `${capitalize(failure)}. Its alerts are off, so it may simply not be started`,
+      "own",
     );
   return verdict(
     "down",
     own && !container?.stale
       ? `Its container runs, but ${failure}`
       : capitalize(failure),
-    true,
+    "own",
   );
 }
 

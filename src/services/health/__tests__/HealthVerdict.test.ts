@@ -36,6 +36,7 @@ function container(
   publicPort = 5612,
 ): ContainerReading {
   return {
+    id: "c0ffee",
     name: "notes-service",
     device: "synology",
     state: "running",
@@ -254,6 +255,16 @@ describe("whose response it is", () => {
     },
   );
 
+  it("is its own failure between two starts, unless another has the port", () => {
+    const own = container({ state: "restarting" }, 5612);
+    const other = container({ id: "f00d", name: "old-client" }, 5612);
+    const by = (containers: ContainerReading[]) =>
+      judgeHealth(subject(), refused, surroundings(containers)).origin.by;
+    expect(by([own])).toBe("own");
+    expect(by([own, other])).toBe("other");
+    expect(by([{ ...own, state: "exited" }])).toBe("other");
+  });
+
   it("is its own when its container runs there, whether that works or fails", () => {
     const itself = surroundings([container({}, 5612)]);
     for (const probe of [answered, refused, serverError])
@@ -283,7 +294,7 @@ describe("two entries at one address", () => {
     expect(judgeHealth(tower, answered, occupied)).toMatchObject({
       status: "unmonitored",
       statusReason:
-        "paper-harvest-client answers at its address, so nothing is known about Tower Client itself",
+        "paper-harvest-client runs at its address, so nothing is known about Tower Client itself",
       container: null,
     });
   });
@@ -295,7 +306,7 @@ describe("two entries at one address", () => {
     );
     expect(judgeHealth(harvest, answered, occupied).status).toBe("healthy");
     expect(judgeHealth(tower, answered, occupied).statusReason).toContain(
-      "Paper Harvest answers",
+      "Paper Harvest runs",
     );
   });
 
@@ -320,7 +331,7 @@ describe("two entries at one address", () => {
     );
     expect(judgeHealth(moved, answered, both)).toMatchObject({
       status: "down",
-      statusReason: expect.stringContaining("Paper Harvest answers"),
+      statusReason: expect.stringContaining("Paper Harvest runs"),
       isOwnResponse: false,
     });
     expect(judgeHealth(harvest, answered, both).status).toBe("healthy");

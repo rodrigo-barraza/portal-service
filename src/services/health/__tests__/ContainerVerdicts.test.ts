@@ -15,6 +15,7 @@ const MINUTE = 60_000;
 const ADDRESS = "http://10.9.9.2:5612";
 const fetchMock = vi.fn();
 let rounds: typeof import("../../ServiceRegistryService.ts").default;
+let directory: typeof import("../ContainerDirectory.ts");
 
 /** A container that publishes the port of `ADDRESS`. */
 const publishing = (name: string, state?: string, status?: string) => ({
@@ -47,6 +48,15 @@ async function register(urls: Record<string, string>) {
   });
 }
 
+/** Have the containers of now known, as an open page does between two rounds. */
+async function takeContainersOver(containers: ReturnType<typeof listed>[]) {
+  docker.answers[NAS] = dockerWith(containers);
+  pass(MINUTE / 2);
+  await directory.refreshContainers();
+  await settle();
+  await directory.refreshContainers();
+}
+
 const pass = (milliseconds: number) =>
   vi.setSystemTime(Date.now() + milliseconds);
 
@@ -57,6 +67,7 @@ beforeEach(async () => {
   answers(200);
   vi.stubGlobal("fetch", fetchMock);
   ({ default: rounds } = await import("../../ServiceRegistryService.ts"));
+  directory = await import("../ContainerDirectory.ts");
   rounds.HEALTH_CHECK_RETRY_DELAY_MS = 0;
 });
 
@@ -228,5 +239,74 @@ describe("whose answer is passed on", () => {
       metadata: { version: "1.0.0" },
       error: "HTTP 502",
     });
+  });
+
+  // Its container was started, or the one that answered is gone
+  it.each([
+    ["fails", 503, [publishing("old-client")]],
+    ["works", 200, [publishing("old-client")]],
+    ["works", 200, []],
+  ])(
+    "shows nothing, until it is asked itself, of a predecessor that %s (%d)",
+    async (_name, httpStatus, containers) => {
+      await register({ "notes-service": ADDRESS, "old-client": ADDRESS });
+      answers(httpStatus);
+      docker.answers[NAS] = dockerWith([
+        publishing("notes-service"),
+        publishing("old-client", "exited", "Exited (0) 6 weeks ago"),
+      ]);
+      await rounds.checkAll();
+
+      await register({ "old-client": ADDRESS });
+      await takeContainersOver(containers);
+      const [old] = rounds.list();
+      expect(old).toMatchObject({
+        status: "unknown",
+        statusReason: "Not checked yet",
+        healthy: false,
+        responseTimeMs: null,
+        metadata: null,
+        error: "Not checked yet",
+        checkedAt: null,
+      });
+
+      answers(200, { version: "1.0.0" });
+      expect((await rounds.checkAll())[0]).toMatchObject({
+        status: "healthy",
+        metadata: { version: "1.0.0" },
+      });
+    },
+  );
+
+  it("asks a container anew that took the place of its own namesake", async () => {
+    await register({ "notes-service": ADDRESS });
+    docker.answers[NAS] = dockerWith([publishing("notes-service")]);
+    expect((await rounds.checkAll())[0].status).toBe("healthy");
+
+    // As a deploy does: the same name, another container
+    const next = { ...publishing("notes-service"), Id: "2".repeat(64) };
+    await takeContainersOver([next]);
+    expect(rounds.list()[0]).toMatchObject({
+      status: "unknown",
+      metadata: null,
+    });
+    answers(502, {});
+    expect((await rounds.checkAll())[0]).toMatchObject({
+      status: "down",
+      healthy: false,
+      metadata: {},
+      error: "HTTP 502",
+    });
+  });
+
+  it("keeps the failure of a container that keeps restarting", async () => {
+    await register({ "notes-service": ADDRESS });
+    answers(502);
+    docker.answers[NAS] = dockerWith([
+      publishing("notes-service", "restarting", "Restarting (1) 1 second ago"),
+    ]);
+    expect((await rounds.checkAll())[0].status).toBe("down");
+    await takeContainersOver([publishing("notes-service")]);
+    expect(rounds.list()[0].status).toBe("down");
   });
 });

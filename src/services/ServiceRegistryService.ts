@@ -15,6 +15,7 @@ import {
 } from "./health/HealthSurroundings.ts";
 import {
   notProbedReason,
+  type HealthSubject,
   type HealthSurroundings,
 } from "./health/HealthVerdict.ts";
 import { describeProbeError } from "./health/ProbeError.ts";
@@ -22,6 +23,8 @@ import { runProbe } from "./health/ProbeLimiter.ts";
 import {
   failedProbe,
   healthFields,
+  isSameContainer,
+  recordProbe,
   type ProbeFields,
   type ProbeRecord,
 } from "./health/ProbeRecord.ts";
@@ -29,7 +32,7 @@ import {
 const probes = new Map<string, ProbeRecord>();
 
 // Consecutive fully-failed check rounds per service, used to debounce
-// healthy→down transitions (see _checkService).
+// healthy→down transitions (see _confirmed).
 const consecutiveFailedRounds = new Map<string, number>();
 
 // The projects the last round showed as healthy. Not every address that
@@ -150,22 +153,32 @@ export default class ServiceRegistryService {
         notProbedReason(serviceSubject(id, service), surroundings) === null,
     );
 
-    const records = await probeBesideContainers(() =>
+    const checked = await probeBesideContainers(() =>
       Promise.all(
-        probed.map(async ([id, service]): Promise<[string, ProbeRecord]> => [
-          id,
-          {
-            target: healthTarget(service),
-            fields: await ServiceRegistryService._checkService(id, service),
-          },
-        ]),
+        probed.map(async ([id, service]) => ({
+          subject: serviceSubject(id, service),
+          target: healthTarget(service),
+          fields: await ServiceRegistryService._checkService(service),
+        })),
       ),
     );
 
     // Projects dropped from the registry, or no longer probed, leave no
     // cached state behind.
+    const previous = new Map(probes);
     probes.clear();
-    for (const [id, record] of records) probes.set(id, record);
+    const beside = currentSurroundings();
+    for (const { subject, target, fields } of checked) {
+      const record = recordProbe(subject, target, fields, beside);
+      probes.set(
+        subject.id,
+        ServiceRegistryService._confirmed(
+          subject,
+          record,
+          previous.get(subject.id),
+        ),
+      );
+    }
     for (const id of consecutiveFailedRounds.keys()) {
       if (!probes.has(id)) consecutiveFailedRounds.delete(id);
     }
@@ -179,8 +192,7 @@ export default class ServiceRegistryService {
     return statuses;
   }
 
-  public static async _checkService(
-    id: string,
+  private static async _checkService(
     service: ProjectEntry,
   ): Promise<ProbeFields> {
     let result = await ServiceRegistryService._attemptHealthCheck(service);
@@ -198,36 +210,50 @@ export default class ServiceRegistryService {
       }
     }
 
-    if (result.healthy) {
+    return result;
+  }
+
+  /**
+   * Debounce healthy→down: one bad round (e.g. a host-wide stall that times
+   * out every probe at once) keeps the last healthy status; only
+   * UNHEALTHY_AFTER_ROUNDS consecutive failed rounds flip the flag. What
+   * another container answered holds nothing up.
+   */
+  private static _confirmed(
+    { id, name }: HealthSubject,
+    record: ProbeRecord,
+    previous: ProbeRecord | undefined,
+  ): ProbeRecord {
+    const { fields } = record;
+    if (fields.healthy) {
       consecutiveFailedRounds.delete(id);
-      return result;
+      return record;
     }
 
-    // Debounce healthy→down: one bad round (e.g. a host-wide stall that
-    // times out every probe at once) keeps the last healthy status; only
-    // UNHEALTHY_AFTER_ROUNDS consecutive failed rounds flip the flag.
     const failedRounds = (consecutiveFailedRounds.get(id) || 0) + 1;
     consecutiveFailedRounds.set(id, failedRounds);
-
-    const previous = probes.get(id);
     if (
-      previous &&
-      shownHealthy.has(id) &&
-      previous.target === healthTarget(service) &&
-      failedRounds < ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS
-    ) {
-      logger.warn(
-        `[ServiceRegistry] ${service.name} failed round ${failedRounds}/${ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS} (${result.error}) — holding healthy until confirmed`,
-      );
-      return {
-        ...result,
+      !previous ||
+      !shownHealthy.has(id) ||
+      previous.target !== record.target ||
+      !isSameContainer(previous.origin, record.origin) ||
+      failedRounds >= ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS
+    )
+      return record;
+
+    const count = `${failedRounds}/${ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS}`;
+    logger.warn(
+      `[ServiceRegistry] ${name} failed round ${count} (${fields.error}) — holding healthy until confirmed`,
+    );
+    return {
+      ...record,
+      fields: {
+        ...fields,
         healthy: true,
         metadata: previous.fields.metadata,
-        error: `Unconfirmed failure (${failedRounds}/${ServiceRegistryService.UNHEALTHY_AFTER_ROUNDS}): ${result.error}`,
-      };
-    }
-
-    return result;
+        error: `Unconfirmed failure (${count}): ${fields.error}`,
+      },
+    };
   }
 
   public static _attemptHealthCheck(
